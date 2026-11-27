@@ -650,16 +650,41 @@ export async function cachePost(
   const post = event.post;
   if (post && post.title) {
     const eventType = event.type ?? ("previousBody" in event ? "PostUpdate" : "PostSubmit");
-    if (post.deleted || isRedactedContent(post.title) || isRedactedContent(post.selftext)) {
+    let title = post.title;
+    let body = post.selftext;
+    let url = post.url;
+
+    // Work around Reddit trigger quirk where payloads arrive as "[Removed by Reddit]" even when live content is intact
+    if (!post.deleted && (isRemovedByReddit(title) || isRemovedByReddit(body))) {
+      try {
+        const livePost = await context.reddit.getPostById(post.id);
+        if (isRemovedByReddit(title) && livePost.title && !isRedactedContent(livePost.title)) {
+          title = livePost.title;
+        }
+        if (isRemovedByReddit(body) && livePost.body !== undefined && !isRedactedContent(livePost.body)) {
+          body = livePost.body;
+        }
+        if (!url && livePost.url) {
+          url = livePost.url;
+        }
+        if (!isRedactedContent(title) && !isRedactedContent(body)) {
+          logger.cache.info(`[${eventType}] Recovered live post data for ${post.id} from redacted trigger payload`);
+        }
+      } catch (e) {
+        logger.cache.warn(`[${eventType}] Error fetching live post ${post.id} after redacted trigger payload`, e);
+      }
+    }
+
+    if (post.deleted || isRedactedContent(title) || isRedactedContent(body)) {
       const prevInfo = formatPreviousBodyDebug(event);
       logger.cache.debug(`[${eventType}] Skipped caching ${post.id}: content is redacted or deleted${prevInfo}`);
       return;
     }
 
     const data: CachedPostData = {
-      title: post.title,
-      body: post.selftext,
-      url: post.url
+      title,
+      body,
+      url
     };
     await context.redis
       .set(post.id, JSON.stringify(data), {
@@ -710,14 +735,29 @@ export async function cacheComment(
   const comment = event.comment;
   if (comment && comment.body) {
     const eventType = event.type ?? ("previousBody" in event ? "CommentUpdate" : "CommentSubmit");
-    if (comment.deleted || isRedactedContent(comment.body)) {
+    let body = comment.body;
+
+    // Work around Reddit trigger quirk where payloads arrive as "[Removed by Reddit]" even when live content is intact
+    if (!comment.deleted && isRemovedByReddit(body)) {
+      try {
+        const liveComment = await context.reddit.getCommentById(comment.id);
+        if (liveComment.body && !isRedactedContent(liveComment.body)) {
+          body = liveComment.body;
+          logger.cache.info(`[${eventType}] Recovered live comment text for ${comment.id} from redacted trigger payload`);
+        }
+      } catch (e) {
+        logger.cache.warn(`[${eventType}] Error fetching live comment ${comment.id} after redacted trigger payload`, e);
+      }
+    }
+
+    if (comment.deleted || isRedactedContent(body)) {
       const prevInfo = formatPreviousBodyDebug(event);
       logger.cache.debug(`[${eventType}] Skipped caching ${comment.id}: content is redacted or deleted${prevInfo}`);
       return;
     }
 
     await context.redis
-      .set(comment.id, comment.body, {
+      .set(comment.id, body, {
         expiration: new Date(Date.now() + CACHE_DURATION * 1000),
       })
       .then(() => logger.cache.debug(`[${eventType}] Wrote ${comment.id} to Redis`))

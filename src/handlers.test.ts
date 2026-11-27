@@ -56,8 +56,14 @@ describe("handlers", () => {
     it("does not cache post when title or selftext is redacted or deleted", async () => {
       const consoleDebug = vi.spyOn(console, "debug").mockImplementation(() => {});
       const redisSet = vi.fn();
+      const getPostById = vi.fn().mockResolvedValue({
+        title: "[Removed by Reddit]",
+        body: "[Removed by Reddit]",
+        url: "",
+      });
       const mockContext = {
         redis: { set: redisSet },
+        reddit: { getPostById },
       } as unknown as TriggerContext;
 
       await cachePost(
@@ -90,6 +96,10 @@ describe("handlers", () => {
       );
 
       expect(redisSet).not.toHaveBeenCalled();
+      // Only "[ Removed by Reddit ]" posts trigger live lookup, never [deleted]/[removed]/deleted:true
+      expect(getPostById).toHaveBeenCalledTimes(2);
+      expect(getPostById).toHaveBeenCalledWith("t3_p1");
+      expect(getPostById).toHaveBeenCalledWith("t3_p3");
       expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [PostSubmit] Skipped caching t3_p1: content is redacted or deleted");
       expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [PostSubmit] Skipped caching t3_p2: content is redacted or deleted");
       expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [PostSubmit] Skipped caching t3_p3: content is redacted or deleted");
@@ -98,6 +108,73 @@ describe("handlers", () => {
       expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [PostSubmit] Skipped caching t3_p6: content is redacted or deleted");
       expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [PostSubmit] Skipped caching t3_p7: content is redacted or deleted");
       consoleDebug.mockRestore();
+    });
+
+    it("recovers live post content when trigger payload is redacted as [Removed by Reddit] and handles API errors", async () => {
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const redisSet = vi.fn().mockResolvedValue("OK");
+      const getPostById = vi
+        .fn()
+        .mockResolvedValueOnce({
+          title: "Recovered Post Title",
+          body: "Recovered Post Body",
+          url: "https://example.com/recovered",
+        })
+        .mockRejectedValueOnce(new Error("API 500"));
+
+      const mockContext = {
+        redis: { set: redisSet },
+        reddit: { getPostById },
+      } as unknown as TriggerContext;
+
+      // 1. Redacted payload where live post is intact -> recovers and caches
+      await cachePost(
+        {
+          post: {
+            id: "t3_recover1",
+            title: "[Removed by Reddit]",
+            selftext: "[Removed by Reddit]",
+            url: "",
+            deleted: false,
+          },
+        } as PostSubmit,
+        mockContext
+      );
+      expect(logSpy).toHaveBeenCalledWith(
+        "[cache] [PostSubmit] Recovered live post data for t3_recover1 from redacted trigger payload"
+      );
+      expect(redisSet).toHaveBeenCalledWith(
+        "t3_recover1",
+        JSON.stringify({
+          title: "Recovered Post Title",
+          body: "Recovered Post Body",
+          url: "https://example.com/recovered",
+        }),
+        { expiration: expect.any(Date) }
+      );
+
+      // 2. Redacted payload where getPostById throws -> warns and skips caching
+      await cachePost(
+        {
+          post: {
+            id: "t3_recover_err",
+            title: "Normal Title",
+            selftext: "[Removed by Reddit]",
+            url: "",
+            deleted: false,
+          },
+        } as PostSubmit,
+        mockContext
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        "[cache] [PostSubmit] Error fetching live post t3_recover_err after redacted trigger payload",
+        expect.any(Error)
+      );
+      expect(redisSet).toHaveBeenCalledTimes(1);
+
+      logSpy.mockRestore();
+      warnSpy.mockRestore();
     });
 
     it("handles Redis write errors gracefully", async () => {
@@ -158,8 +235,10 @@ describe("handlers", () => {
     it("does not cache comment when body is redacted or deleted", async () => {
       const consoleDebug = vi.spyOn(console, "debug").mockImplementation(() => {});
       const redisSet = vi.fn();
+      const getCommentById = vi.fn().mockResolvedValue({ body: "[Removed by Reddit]" });
       const mockContext = {
         redis: { set: redisSet },
+        reddit: { getCommentById },
       } as unknown as TriggerContext;
 
       await cacheComment(
@@ -180,11 +259,54 @@ describe("handlers", () => {
       );
 
       expect(redisSet).not.toHaveBeenCalled();
+      expect(getCommentById).toHaveBeenCalledTimes(1);
+      expect(getCommentById).toHaveBeenCalledWith("t1_c1");
       expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [CommentSubmit] Skipped caching t1_c1: content is redacted or deleted");
       expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [CommentSubmit] Skipped caching t1_c2: content is redacted or deleted");
       expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [CommentSubmit] Skipped caching t1_c3: content is redacted or deleted");
       expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [CommentSubmit] Skipped caching t1_c4: content is redacted or deleted");
       consoleDebug.mockRestore();
+    });
+
+    it("recovers live comment text when trigger payload is redacted as [Removed by Reddit] and handles API errors", async () => {
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const redisSet = vi.fn().mockResolvedValue("OK");
+      const getCommentById = vi
+        .fn()
+        .mockResolvedValueOnce({ body: "Recovered live comment text" })
+        .mockRejectedValueOnce(new Error("Comment API 503"));
+
+      const mockContext = {
+        redis: { set: redisSet },
+        reddit: { getCommentById },
+      } as unknown as TriggerContext;
+
+      // 1. Redacted payload where live comment is intact -> recovers and caches
+      await cacheComment(
+        { comment: { id: "t1_recover1", body: "[Removed by Reddit]", deleted: false } } as CommentSubmit,
+        mockContext
+      );
+      expect(logSpy).toHaveBeenCalledWith(
+        "[cache] [CommentSubmit] Recovered live comment text for t1_recover1 from redacted trigger payload"
+      );
+      expect(redisSet).toHaveBeenCalledWith("t1_recover1", "Recovered live comment text", {
+        expiration: expect.any(Date),
+      });
+
+      // 2. Redacted payload where getCommentById throws -> warns and skips caching
+      await cacheComment(
+        { comment: { id: "t1_recover_err", body: "[Removed by Reddit]", deleted: false } } as CommentSubmit,
+        mockContext
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        "[cache] [CommentSubmit] Error fetching live comment t1_recover_err after redacted trigger payload",
+        expect.any(Error)
+      );
+      expect(redisSet).toHaveBeenCalledTimes(1);
+
+      logSpy.mockRestore();
+      warnSpy.mockRestore();
     });
 
     it("handles Redis write errors gracefully", async () => {
@@ -3332,6 +3454,10 @@ describe("handlers", () => {
       const redisSet = vi.fn().mockResolvedValue("OK");
       const mockCacheContext = {
         redis: { set: redisSet },
+        reddit: {
+          getCommentById: vi.fn().mockResolvedValue({ body: "[Removed by Reddit]" }),
+          getPostById: vi.fn().mockResolvedValue({ title: "[Removed by Reddit]", body: "[Removed by Reddit]", url: "" }),
+        },
       } as unknown as TriggerContext;
 
       // CommentUpdate / PostUpdate with "[Removed by Reddit]" (no spaces) must NOT overwrite Redis,
