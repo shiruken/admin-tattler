@@ -3461,7 +3461,7 @@ describe("handlers", () => {
       } as unknown as TriggerContext;
 
       // CommentUpdate / PostUpdate with "[Removed by Reddit]" (no spaces) must NOT overwrite Redis,
-      // and logs event type + previousBody metadata without raw text
+      // and logs event type + redaction reason without raw text
       const debugSpy = vi.spyOn(console, "debug").mockImplementation(() => {});
       await cacheComment(
         {
@@ -3491,13 +3491,13 @@ describe("handlers", () => {
       );
       expect(redisSet).not.toHaveBeenCalled();
       expect(debugSpy).toHaveBeenCalledWith(
-        "[debug] [cache] [CommentUpdate] Skipped caching t1_nospaces: body=[Removed by Reddit] (previousBody: 21 chars)"
+        "[debug] [cache] [CommentUpdate] Skipped caching t1_nospaces: body=[Removed by Reddit]"
       );
       expect(debugSpy).toHaveBeenCalledWith(
-        "[debug] [cache] [CommentUpdate] Skipped caching t1_nospaces_empty: body=[Removed by Reddit] (previousBody: empty)"
+        "[debug] [cache] [CommentUpdate] Skipped caching t1_nospaces_empty: body=[Removed by Reddit]"
       );
       expect(debugSpy).toHaveBeenCalledWith(
-        "[debug] [cache] [PostUpdate] Skipped caching t3_nospaces: title=[Removed by Reddit] (previousBody: redacted)"
+        "[debug] [cache] [PostUpdate] Skipped caching t3_nospaces: title=[Removed by Reddit]"
       );
       debugSpy.mockRestore();
 

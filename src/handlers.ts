@@ -677,8 +677,7 @@ export async function cachePost(
 
     if (post.deleted || isRedactedContent(title) || isRedactedContent(body)) {
       const reason = describeSkipReason(post.deleted, { title, body });
-      const prevInfo = formatPreviousBodyDebug(event);
-      logger.cache.debug(`[${eventType}] Skipped caching ${post.id}: ${reason}${prevInfo}`);
+      logger.cache.debug(`[${eventType}] Skipped caching ${post.id}: ${reason}`);
       return;
     }
 
@@ -753,8 +752,7 @@ export async function cacheComment(
 
     if (comment.deleted || isRedactedContent(body)) {
       const reason = describeSkipReason(comment.deleted, { body });
-      const prevInfo = formatPreviousBodyDebug(event);
-      logger.cache.debug(`[${eventType}] Skipped caching ${comment.id}: ${reason}${prevInfo}`);
+      logger.cache.debug(`[${eventType}] Skipped caching ${comment.id}: ${reason}`);
       return;
     }
 
@@ -1196,25 +1194,6 @@ function describeSkipReason(
     reasons.push(`body=${fields.body.trim()}`);
   }
   return reasons.join(", ");
-}
-
-/**
- * Format exploratory previousBody metadata for Update events without logging raw user text
- * @param event A Submit or Update trigger event
- * @returns Debug suffix describing previousBody availability, or empty string
- */
-function formatPreviousBodyDebug(event: PostSubmit | PostUpdate | CommentSubmit | CommentUpdate): string {
-  if (!("previousBody" in event)) {
-    return "";
-  }
-  const prev = event.previousBody;
-  if (!prev) {
-    return " (previousBody: empty)";
-  }
-  if (isRedactedContent(prev)) {
-    return " (previousBody: redacted)";
-  }
-  return ` (previousBody: ${prev.length} chars)`;
 }
 
 /**
