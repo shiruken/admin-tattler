@@ -12,7 +12,16 @@ updates:
     - package-ecosystem: "npm"
       directory: "/"
       schedule:
-          interval: "monthly"
+          interval: "weekly"
+      groups:
+          devvit:
+              patterns:
+                  - "devvit"
+                  - "@devvit/*"
+          vitest:
+              patterns:
+                  - "vitest"
+                  - "@vitest/*"
       ignore:
           - dependency-name: "typescript"
             update-types: ["version-update:semver-major"]
