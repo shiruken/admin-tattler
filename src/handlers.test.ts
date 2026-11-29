@@ -100,13 +100,13 @@ describe("handlers", () => {
       expect(getPostById).toHaveBeenCalledTimes(2);
       expect(getPostById).toHaveBeenCalledWith("t3_p1");
       expect(getPostById).toHaveBeenCalledWith("t3_p3");
-      expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [PostSubmit] Skipped caching t3_p1: content is redacted or deleted");
-      expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [PostSubmit] Skipped caching t3_p2: content is redacted or deleted");
-      expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [PostSubmit] Skipped caching t3_p3: content is redacted or deleted");
-      expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [PostSubmit] Skipped caching t3_p4: content is redacted or deleted");
-      expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [PostSubmit] Skipped caching t3_p5: content is redacted or deleted");
-      expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [PostSubmit] Skipped caching t3_p6: content is redacted or deleted");
-      expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [PostSubmit] Skipped caching t3_p7: content is redacted or deleted");
+      expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [PostSubmit] Skipped caching t3_p1: title=[ Removed by Reddit ]");
+      expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [PostSubmit] Skipped caching t3_p2: title=[deleted]");
+      expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [PostSubmit] Skipped caching t3_p3: body=[ Removed by Reddit ]");
+      expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [PostSubmit] Skipped caching t3_p4: title=[removed]");
+      expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [PostSubmit] Skipped caching t3_p5: body=[deleted]");
+      expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [PostSubmit] Skipped caching t3_p6: body=[removed]");
+      expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [PostSubmit] Skipped caching t3_p7: deleted=true");
       consoleDebug.mockRestore();
     });
 
@@ -261,10 +261,10 @@ describe("handlers", () => {
       expect(redisSet).not.toHaveBeenCalled();
       expect(getCommentById).toHaveBeenCalledTimes(1);
       expect(getCommentById).toHaveBeenCalledWith("t1_c1");
-      expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [CommentSubmit] Skipped caching t1_c1: content is redacted or deleted");
-      expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [CommentSubmit] Skipped caching t1_c2: content is redacted or deleted");
-      expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [CommentSubmit] Skipped caching t1_c3: content is redacted or deleted");
-      expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [CommentSubmit] Skipped caching t1_c4: content is redacted or deleted");
+      expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [CommentSubmit] Skipped caching t1_c1: body=[ Removed by Reddit ]");
+      expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [CommentSubmit] Skipped caching t1_c2: body=[deleted]");
+      expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [CommentSubmit] Skipped caching t1_c3: body=[removed]");
+      expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [CommentSubmit] Skipped caching t1_c4: deleted=true");
       consoleDebug.mockRestore();
     });
 
@@ -3491,13 +3491,13 @@ describe("handlers", () => {
       );
       expect(redisSet).not.toHaveBeenCalled();
       expect(debugSpy).toHaveBeenCalledWith(
-        "[debug] [cache] [CommentUpdate] Skipped caching t1_nospaces: content is redacted or deleted (previousBody: 21 chars)"
+        "[debug] [cache] [CommentUpdate] Skipped caching t1_nospaces: body=[Removed by Reddit] (previousBody: 21 chars)"
       );
       expect(debugSpy).toHaveBeenCalledWith(
-        "[debug] [cache] [CommentUpdate] Skipped caching t1_nospaces_empty: content is redacted or deleted (previousBody: empty)"
+        "[debug] [cache] [CommentUpdate] Skipped caching t1_nospaces_empty: body=[Removed by Reddit] (previousBody: empty)"
       );
       expect(debugSpy).toHaveBeenCalledWith(
-        "[debug] [cache] [PostUpdate] Skipped caching t3_nospaces: content is redacted or deleted (previousBody: redacted)"
+        "[debug] [cache] [PostUpdate] Skipped caching t3_nospaces: title=[Removed by Reddit] (previousBody: redacted)"
       );
       debugSpy.mockRestore();
 

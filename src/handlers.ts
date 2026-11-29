@@ -676,8 +676,9 @@ export async function cachePost(
     }
 
     if (post.deleted || isRedactedContent(title) || isRedactedContent(body)) {
+      const reason = describeSkipReason(post.deleted, { title, body });
       const prevInfo = formatPreviousBodyDebug(event);
-      logger.cache.debug(`[${eventType}] Skipped caching ${post.id}: content is redacted or deleted${prevInfo}`);
+      logger.cache.debug(`[${eventType}] Skipped caching ${post.id}: ${reason}${prevInfo}`);
       return;
     }
 
@@ -751,8 +752,9 @@ export async function cacheComment(
     }
 
     if (comment.deleted || isRedactedContent(body)) {
+      const reason = describeSkipReason(comment.deleted, { body });
       const prevInfo = formatPreviousBodyDebug(event);
-      logger.cache.debug(`[${eventType}] Skipped caching ${comment.id}: content is redacted or deleted${prevInfo}`);
+      logger.cache.debug(`[${eventType}] Skipped caching ${comment.id}: ${reason}${prevInfo}`);
       return;
     }
 
@@ -1171,6 +1173,29 @@ export function formatPriorModAction(priorAction: CachedModAction): string {
     default:
       return `Previously actioned (${priorAction.action}) by ${actor}`;
   }
+}
+
+/**
+ * Describe why a post or comment was skipped from caching without logging raw user text
+ * @param deleted Whether the trigger payload marked the item as deleted
+ * @param fields Post/comment fields to check for redacted placeholders
+ * @returns Skip reason string containing only safe flags and redacted placeholders
+ */
+function describeSkipReason(
+  deleted: boolean | undefined,
+  fields: { title?: string; body?: string }
+): string {
+  const reasons: string[] = [];
+  if (deleted) {
+    reasons.push("deleted=true");
+  }
+  if (fields.title && isRedactedContent(fields.title)) {
+    reasons.push(`title=${fields.title.trim()}`);
+  }
+  if (fields.body && isRedactedContent(fields.body)) {
+    reasons.push(`body=${fields.body.trim()}`);
+  }
+  return reasons.join(", ");
 }
 
 /**
