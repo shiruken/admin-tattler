@@ -2036,6 +2036,245 @@ describe("handlers", () => {
       errorSpy.mockRestore();
     });
 
+    it("suppresses shifted-timestamp duplicates via cooldown, logs timing deltas, clears on reversal, and fails open on Redis errors", async () => {
+      vi.useFakeTimers();
+      try {
+        const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+        const debugSpy = vi.spyOn(console, "debug").mockImplementation(() => {});
+        const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+        const createModInboxConversation = vi.fn().mockResolvedValue("conv_cd");
+        const reply = vi.fn().mockResolvedValue(undefined);
+        const store = new Map<string, string>();
+
+        const redisGet = vi.fn().mockImplementation(async (key: string) => {
+          if (key === "mods") return "localmod";
+          return store.get(key);
+        });
+        const redisSet = vi.fn().mockImplementation(async (key: string, val: string, opts?: { nx?: boolean }) => {
+          if (opts?.nx && store.has(key)) {
+            return undefined;
+          }
+          store.set(key, val);
+          return "OK";
+        });
+        const redisDel = vi.fn().mockImplementation(async (...keys: string[]) => {
+          for (const key of keys) {
+            store.delete(key);
+          }
+        });
+
+        const mockContext = {
+          settings: {
+            getAll: vi.fn().mockResolvedValue(baseSettings),
+          },
+          redis: { get: redisGet, set: redisSet, del: redisDel },
+          reddit: {
+            getCurrentSubreddit: vi.fn().mockResolvedValue({
+              name: "testsub",
+              getModerators: vi.fn().mockReturnValue((async function*() { yield { username: "localmod" }; })()),
+            }),
+            modMail: { createModInboxConversation, reply },
+          },
+        } as unknown as TriggerContext;
+
+        const baseTime = new Date("2026-11-30T15:11:59.000Z");
+        vi.setSystemTime(baseTime);
+
+        // 1. First removecomment by [ Redacted ] -> alerts and stores cooldown key per (action, target)
+        await checkModAction(
+          {
+            action: "removecomment",
+            actionedAt: new Date(baseTime.getTime() - 10_000),
+            moderator: { name: "[ Redacted ]" },
+            subreddit: { id: "t5_testsub", name: "testsub" },
+            targetComment: { id: "t1_cd1", body: "Comment" },
+          } as unknown as ModAction,
+          mockContext
+        );
+        expect(createModInboxConversation).toHaveBeenCalledTimes(1);
+        expect(store.has("dedup:recent:removecomment:t1_cd1")).toBe(true);
+
+        // 2. Duplicate removecomment 18s later with shifted actionedAt (+4.7s) -> suppressed with timing log
+        vi.setSystemTime(new Date(baseTime.getTime() + 18_000));
+        await checkModAction(
+          {
+            action: "removecomment",
+            actionedAt: new Date(baseTime.getTime() - 5_300),
+            moderator: { name: "[ Redacted ]" },
+            subreddit: { id: "t5_testsub", name: "testsub" },
+            targetComment: { id: "t1_cd1", body: "Comment" },
+          } as unknown as ModAction,
+          mockContext
+        );
+        expect(createModInboxConversation).toHaveBeenCalledTimes(1);
+        expect(reply).not.toHaveBeenCalled();
+        expect(logSpy).toHaveBeenCalledWith(
+          "[action] Ignored duplicate removecomment by [ Redacted ] on t1_cd1 (dedup:recent:removecomment:t1_cd1, 18.0s since previous, actionedAt +4.7s)"
+        );
+
+        // 3. Duplicate attributed to Anti-Evil Operations with earlier actionedAt (-2.0s) also suppressed
+        vi.setSystemTime(new Date(baseTime.getTime() + 20_000));
+        await checkModAction(
+          {
+            action: "removecomment",
+            actionedAt: new Date(baseTime.getTime() - 12_000),
+            moderator: { name: "Anti-Evil Operations" },
+            subreddit: { id: "t5_testsub", name: "testsub" },
+            targetComment: { id: "t1_cd1", body: "Comment" },
+          } as unknown as ModAction,
+          mockContext
+        );
+        expect(reply).not.toHaveBeenCalled();
+        expect(logSpy).toHaveBeenCalledWith(
+          "[action] Ignored duplicate removecomment by Anti-Evil Operations on t1_cd1 (dedup:recent:removecomment:t1_cd1, 20.0s since previous, actionedAt -2.0s)"
+        );
+
+        // 4. Same action on a DIFFERENT target comment is NOT suppressed
+        await checkModAction(
+          {
+            action: "removecomment",
+            actionedAt: new Date(baseTime.getTime() + 1_000),
+            moderator: { name: "[ Redacted ]" },
+            subreddit: { id: "t5_testsub", name: "testsub" },
+            targetComment: { id: "t1_cd2", body: "Other comment" },
+          } as unknown as ModAction,
+          mockContext
+        );
+        expect(createModInboxConversation).toHaveBeenCalledTimes(2);
+
+        // 5. Opposite action (approvecomment, even by a different Admin label) is NOT suppressed AND clears removecomment/spamcomment cooldown keys
+        await checkModAction(
+          {
+            action: "approvecomment",
+            actionedAt: new Date(baseTime.getTime() + 2_000),
+            moderator: { name: "Reddit Legal" },
+            subreddit: { id: "t5_testsub", name: "testsub" },
+            targetComment: { id: "t1_cd1", body: "Comment" },
+          } as unknown as ModAction,
+          mockContext
+        );
+        expect(reply).toHaveBeenCalledTimes(1);
+        expect(store.has("dedup:recent:removecomment:t1_cd1")).toBe(false);
+
+        // 6. Re-removal immediately after reversal fires cleanly (cooldown was cleared)
+        await checkModAction(
+          {
+            action: "removecomment",
+            actionedAt: new Date(baseTime.getTime() + 3_000),
+            moderator: { name: "Anti-Evil Operations" },
+            subreddit: { id: "t5_testsub", name: "testsub" },
+            targetComment: { id: "t1_cd1", body: "Comment" },
+          } as unknown as ModAction,
+          mockContext
+        );
+        expect(reply).toHaveBeenCalledTimes(2);
+
+        // 7. Post reversal clears opposite post cooldown keys (removelink <-> approvelink) and targetless action skips cooldown
+        redisDel.mockRejectedValueOnce(new Error("del failed"));
+        await checkModAction(
+          {
+            action: "removelink",
+            moderator: { name: "Anti-Evil Operations" },
+            subreddit: { id: "t5_testsub", name: "testsub" },
+            targetPost: { id: "t3_cd_post", title: "Post" },
+          } as unknown as ModAction,
+          mockContext
+        );
+        await checkModAction(
+          {
+            action: "approvelink",
+            moderator: { name: "Anti-Evil Operations" },
+            subreddit: { id: "t5_testsub", name: "testsub" },
+            targetPost: { id: "t3_cd_post", title: "Post" },
+          } as unknown as ModAction,
+          mockContext
+        );
+        expect(store.has("dedup:recent:removelink:t3_cd_post")).toBe(false);
+
+        await checkModAction(
+          {
+            id: "ModAction_targetless",
+            action: "editsettings",
+            moderator: { name: "Anti-Evil Operations" },
+            subreddit: { id: "t5_testsub", name: "testsub" },
+          } as unknown as ModAction,
+          mockContext
+        );
+        expect(createModInboxConversation).toHaveBeenCalledTimes(4);
+
+        // 8. Cooldown diagnostic timing fallbacks: empty prevRaw, malformed JSON, empty object, and redis.get error
+        store.set("dedup:recent:removelink:t3_empty", "");
+        await checkModAction(
+          {
+            id: "ModAction_cd_empty",
+            action: "removelink",
+            moderator: { name: "Anti-Evil Operations" },
+            subreddit: { id: "t5_testsub", name: "testsub" },
+            targetPost: { id: "t3_empty", title: "Post" },
+          } as unknown as ModAction,
+          mockContext
+        );
+        store.set("dedup:recent:removelink:t3_badjson", "{bad");
+        await checkModAction(
+          {
+            id: "ModAction_cd_badjson",
+            action: "removelink",
+            moderator: { name: "Anti-Evil Operations" },
+            subreddit: { id: "t5_testsub", name: "testsub" },
+            targetPost: { id: "t3_badjson", title: "Post" },
+          } as unknown as ModAction,
+          mockContext
+        );
+        store.set("dedup:recent:removelink:t3_emptyobj", "{}");
+        await checkModAction(
+          {
+            id: "ModAction_cd_emptyobj",
+            action: "removelink",
+            moderator: { name: "Anti-Evil Operations" },
+            subreddit: { id: "t5_testsub", name: "testsub" },
+            targetPost: { id: "t3_emptyobj", title: "Post" },
+          } as unknown as ModAction,
+          mockContext
+        );
+        redisGet.mockImplementationOnce(async () => "localmod").mockRejectedValueOnce(new Error("get failed"));
+        await checkModAction(
+          {
+            id: "ModAction_cd_geterr",
+            action: "removelink",
+            moderator: { name: "Anti-Evil Operations" },
+            subreddit: { id: "t5_testsub", name: "testsub" },
+            targetPost: { id: "t3_empty", title: "Post" },
+          } as unknown as ModAction,
+          mockContext
+        );
+        expect(createModInboxConversation).toHaveBeenCalledTimes(4);
+
+        // 9. Redis set error on cooldown check fails open and still alerts
+        redisSet.mockImplementationOnce(async () => "OK").mockRejectedValueOnce(new Error("cooldown set failed"));
+        await checkModAction(
+          {
+            id: "ModAction_cd_seterr",
+            action: "removelink",
+            moderator: { name: "Anti-Evil Operations" },
+            subreddit: { id: "t5_testsub", name: "testsub" },
+            targetPost: { id: "t3_seterr", title: "Post" },
+          } as unknown as ModAction,
+          mockContext
+        );
+        expect(errorSpy).toHaveBeenCalledWith(
+          "[action] Error checking cooldown deduplication for dedup:recent:removelink:t3_seterr",
+          expect.any(Error)
+        );
+        expect(createModInboxConversation).toHaveBeenCalledTimes(5);
+
+        debugSpy.mockRestore();
+        logSpy.mockRestore();
+        errorSpy.mockRestore();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("continues to alert and logs error if getBannedUsers throws an error", async () => {
       const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
       const createModInboxConversation = vi.fn().mockResolvedValue(undefined);
@@ -3300,6 +3539,9 @@ describe("handlers", () => {
         redis: {
           get: redisGet,
           set: redisSet,
+          del: vi.fn().mockImplementation(async (...keys: string[]) => {
+            for (const key of keys) store.delete(key);
+          }),
           zAdd: vi.fn().mockResolvedValue(1),
           zCard: vi.fn().mockResolvedValue(1),
         },
@@ -3364,7 +3606,7 @@ describe("handlers", () => {
       await checkModAction(
         {
           id: "ModAction_later_admin",
-          action: "removelink",
+          action: "approvelink",
           actionedAt: new Date("2026-11-20T10:00:10.000Z"),
           moderator: { name: "Anti-Evil Operations" },
           subreddit: { id: "t5_testsub", name: "testsub" },
@@ -3375,7 +3617,7 @@ describe("handlers", () => {
       expect(createModInboxConversation).toHaveBeenCalledTimes(1);
       expect(reply).toHaveBeenCalledTimes(1);
       expect(reply.mock.calls[0][0].body).toContain(
-        "* **Action:** `removelink` (Previously removed by u/localmod)"
+        "* **Action:** `approvelink` (Previously removed by u/localmod)"
       );
 
       // 5. addModNote-only mode (no Modmail or webhooks) skips modaction Redis lookup
@@ -3877,7 +4119,7 @@ describe("handlers", () => {
       await checkModAction(
         {
           id: "ModAction_thread_app_fail",
-          action: "approvecomment",
+          action: "lock",
           moderator: { name: "Reddit Legal" },
           subreddit: { id: "t5_testsub", name: "testsub" },
           targetComment: { id: "t1_thread1", body: "Original comment" },

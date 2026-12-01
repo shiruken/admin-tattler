@@ -9,6 +9,7 @@ const MODERATOR_CACHE_TTL_SECONDS = 60*60*24; // 24 hours (self-heal missed webh
 const RECENT_SUBMISSION_RETRY_WINDOW_MS = 60_000; // 60 seconds
 const RETRY_DELAY_MS = 1000; // 1 second
 const DEDUP_CACHE_TTL_SECONDS = 60*60*24; // 24 hours (1 day)
+const DEDUP_COOLDOWN_SECONDS = 60*2; // 2 minutes for shifted-timestamp duplicate triggers
 const COMMENT_MOD_ACTIONS = new Set(["removecomment", "spamcomment", "approvecomment"]);
 const POST_MOD_ACTIONS = new Set(["removelink", "spamlink", "approvelink"]);
 const REMOVAL_MOD_ACTIONS = new Set(["removecomment", "spamcomment", "removelink", "spamlink"]);
@@ -185,6 +186,52 @@ export async function checkModAction(event: ModAction, context: TriggerContext) 
     logger.action.debug(`Stored deduplication key ${dedupKey}`);
   } catch (e) {
     logger.action.error(`Error checking action deduplication for ${dedupKey}`, e);
+  }
+
+  // Short cooldown per (action, target) to suppress duplicate Reddit triggers with shifted timestamps
+  if (targetIdentifier) {
+    const cooldownKey = `dedup:recent:${action}:${targetIdentifier}`;
+    const nowMs = Date.now();
+    const actionedAtMs = typeof timestamp === "number" ? timestamp : undefined;
+    const cooldownPayload = JSON.stringify({
+      seenAt: nowMs,
+      ...(actionedAtMs !== undefined ? { actionedAt: actionedAtMs } : {}),
+    });
+
+    try {
+      const isNewCooldown = await context.redis.set(cooldownKey, cooldownPayload, {
+        nx: true,
+        expiration: new Date(nowMs + DEDUP_COOLDOWN_SECONDS * 1000),
+      });
+      if (!isNewCooldown) {
+        let timingInfo = "";
+        try {
+          const prevRaw = await context.redis.get(cooldownKey);
+          timingInfo = formatCooldownTiming(prevRaw, nowMs, actionedAtMs);
+        } catch {
+          // Best-effort diagnostic timing only
+        }
+        logger.action.info(
+          `Ignored duplicate ${action} by ${moderatorName} on ${targetIdentifier} (${cooldownKey}${timingInfo})`
+        );
+        return;
+      }
+      logger.action.debug(`Stored cooldown deduplication key ${cooldownKey}`);
+
+      const oppositeActions = getOppositeCooldownActions(action);
+      if (oppositeActions.length > 0 && typeof context.redis.del === "function") {
+        const oppositeKeys = oppositeActions.map(
+          (opp) => `dedup:recent:${opp}:${targetIdentifier}`
+        );
+        try {
+          await context.redis.del(...oppositeKeys);
+        } catch {
+          // Best-effort opposite cooldown cleanup
+        }
+      }
+    } catch (e) {
+      logger.action.error(`Error checking cooldown deduplication for ${cooldownKey}`, e);
+    }
   }
 
   logger.action.info(`Detected ${action} by ${moderatorName}`);
@@ -1170,6 +1217,60 @@ export function formatPriorModAction(priorAction: CachedModAction): string {
       return `Previously approved by ${actor}`;
     default:
       return `Previously actioned (${priorAction.action}) by ${actor}`;
+  }
+}
+
+/**
+ * Return opposite content actions whose cooldown keys should be cleared on reversal
+ * @param action Current ModAction string
+ * @returns Array of opposite action names
+ */
+function getOppositeCooldownActions(action: string): string[] {
+  switch (action) {
+    case "approvecomment":
+      return ["removecomment", "spamcomment"];
+    case "removecomment":
+    case "spamcomment":
+      return ["approvecomment"];
+    case "approvelink":
+      return ["removelink", "spamlink"];
+    case "removelink":
+    case "spamlink":
+      return ["approvelink"];
+    default:
+      return [];
+  }
+}
+
+/**
+ * Format diagnostic timing delta for a suppressed cooldown duplicate
+ * @param prevRaw JSON string stored in Redis for the first trigger
+ * @param nowMs Current epoch time in milliseconds
+ * @param currentActionedAt Optional actionedAt epoch time in milliseconds
+ * @returns Formatted timing suffix (e.g. ", 18.0s since previous, actionedAt +4.7s") or empty string
+ */
+function formatCooldownTiming(
+  prevRaw: string | undefined,
+  nowMs: number,
+  currentActionedAt?: number
+): string {
+  if (!prevRaw) {
+    return "";
+  }
+  try {
+    const prev = JSON.parse(prevRaw) as { seenAt?: number; actionedAt?: number };
+    const parts: string[] = [];
+    if (typeof prev.seenAt === "number") {
+      parts.push(`${((nowMs - prev.seenAt) / 1000).toFixed(1)}s since previous`);
+    }
+    if (typeof prev.actionedAt === "number" && currentActionedAt !== undefined) {
+      const deltaSec = (currentActionedAt - prev.actionedAt) / 1000;
+      const sign = deltaSec >= 0 ? "+" : "";
+      parts.push(`actionedAt ${sign}${deltaSec.toFixed(1)}s`);
+    }
+    return parts.length ? `, ${parts.join(", ")}` : "";
+  } catch {
+    return "";
   }
 }
 
