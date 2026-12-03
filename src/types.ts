@@ -14,6 +14,8 @@ export type Settings = {
   excludeContext: boolean;
   /** Add mod note to users actioned by Reddit Admins */
   addModNote: boolean;
+  /** Automatically re-remove moderator-removed content if Reddit Admins later approve it */
+  protectModRemovals?: boolean;
 };
 
 /**

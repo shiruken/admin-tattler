@@ -61,6 +61,13 @@ export const settings: SettingsFormField[] = [
         helpText: "Flag users actioned by the Reddit Admins with a Mod Note",
         defaultValue: false,
       },
+      {
+        type: "boolean",
+        name: "protectModRemovals",
+        label: "Protect Moderator Removals",
+        helpText: "Automatically re-remove moderator-removed content if Reddit Admins later approve it.",
+        defaultValue: false,
+      },
     ],
   },
 ];

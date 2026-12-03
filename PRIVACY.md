@@ -1,6 +1,6 @@
 # Privacy Policy
 
-*Last updated: November 29, 2026*
+*Last updated: December 2, 2026*
 
 Admin Tattler is a Reddit Devvit app installed by subreddit moderators to monitor and report Reddit Admin actions in their subreddit. Data on Reddit is governed by the [Reddit Privacy Policy](https://www.reddit.com/policies/privacy-policy).
 
@@ -11,10 +11,10 @@ Admin Tattler stores its data in Reddit's per-subreddit Devvit Redis store. Each
 | Data | Purpose | Retention |
 |---|---|---|
 | **Post and comment content** (post titles, bodies, URLs, and comment text) | Include original context in reports if Reddit Admins remove the content (redacted or deleted placeholders are not stored) | 30 days |
-| **Prior moderator actions** (action type, moderator username, timestamp) | Note whether actioned content was previously removed or approved by local moderators | 30 days |
+| **Prior moderator actions** (action type, moderator username, timestamp) | Note whether actioned content was previously removed or approved by local moderators, and optionally restore moderator removals if Reddit Admins later approve the content | 90 days |
 | **Modmail conversation IDs** | Thread follow-up Admin actions on the same post or comment into one Modmail conversation | 30 days |
 | **Moderator list cache** (subreddit moderator usernames) | Tell local moderator actions apart from Reddit Admin actions | 24 hours |
-| **Action deduplication keys** (action IDs and fingerprints) | Avoid duplicate notifications for the same event | 24 hours |
+| **Action deduplication keys** (action IDs, fingerprints, and temporary self-action markers) | Avoid duplicate notifications for the same event or self-initiated re-removals | Up to 24 hours |
 | **Admin removal counts per user** (username, actioned content IDs, timestamps) | Display repeat Admin content removal counts per user in the subreddit | Kept until reversed by Admin approval or the app is uninstalled |
 
 If moderators enable the optional **Add Mod Note** setting, Admin Tattler creates Reddit Mod Notes on actioned users and deletes its own notes if Admins later approve the content. Those notes are stored on Reddit under Reddit's Privacy Policy.

@@ -5,11 +5,13 @@ import { getValidatedSettings, parseWebhookURLs } from "./settings.js";
 import { logger } from "./logger.js";
 
 const CACHE_DURATION = 60*60*24*30; // 30 days
+const MOD_ACTION_CACHE_DURATION = 60*60*24*90; // 90 days
 const MODERATOR_CACHE_TTL_SECONDS = 60*60*24; // 24 hours (self-heal missed webhooks)
 const RECENT_SUBMISSION_RETRY_WINDOW_MS = 60_000; // 60 seconds
 const RETRY_DELAY_MS = 1000; // 1 second
 const DEDUP_CACHE_TTL_SECONDS = 60*60*24; // 24 hours (1 day)
 const DEDUP_COOLDOWN_SECONDS = 60*2; // 2 minutes for shifted-timestamp duplicate triggers
+const APP_REREMOVE_MARKER_TTL_SECONDS = 60*2; // 2 minutes for self-initiated re-removal echo guard
 const COMMENT_MOD_ACTIONS = new Set(["removecomment", "spamcomment", "approvecomment"]);
 const POST_MOD_ACTIONS = new Set(["removelink", "spamlink", "approvelink"]);
 const REMOVAL_MOD_ACTIONS = new Set(["removecomment", "spamcomment", "removelink", "spamlink"]);
@@ -155,9 +157,26 @@ export async function checkModAction(event: ModAction, context: TriggerContext) 
   const settings = await getValidatedSettings(context);
   const webhookURLs = parseWebhookURLs(settings.webhookURL);
 
-  // If all reporting routes and mod notes are disabled, skip processing
-  if (!settings.sendModmail && webhookURLs.length === 0 && !settings.addModNote) {
-    logger.action.info(`Ignored ${action} by ${moderatorName}: all reporting routes and mod notes are disabled`);
+  // Ignore self-initiated re-removals if Reddit attributes them to "[ Redacted ]" instead of the app account
+  if (settings.protectModRemovals && REMOVAL_MOD_ACTIONS.has(action)) {
+    const echoTargetId = getContentTargetId(action, event);
+    if (echoTargetId) {
+      const markerKey = `app_reremove:${echoTargetId}`;
+      try {
+        const marker = await context.redis.get(markerKey);
+        if (marker) {
+          logger.action.info(`Ignored self-initiated re-removal on ${echoTargetId} (attributed to ${moderatorName})`);
+          return;
+        }
+      } catch (e) {
+        logger.action.error(`Error checking re-removal marker ${markerKey}`, e);
+      }
+    }
+  }
+
+  // If all reporting routes, mod notes, and removal protection are disabled, skip processing
+  if (!settings.sendModmail && webhookURLs.length === 0 && !settings.addModNote && !settings.protectModRemovals) {
+    logger.action.info(`Ignored ${action} by ${moderatorName}: all reporting routes, mod notes, and removal protection are disabled`);
     return;
   }
 
@@ -358,7 +377,11 @@ export async function checkModAction(event: ModAction, context: TriggerContext) 
 
     let priorModActionNote = "";
     const contentTargetId = getContentTargetId(action, event);
-    if (contentTargetId && (settings.sendModmail || webhookURLs.length > 0)) {
+    const isAdminApproval = action === "approvelink" || action === "approvecomment";
+    if (
+      contentTargetId &&
+      (settings.sendModmail || webhookURLs.length > 0 || (settings.protectModRemovals && isAdminApproval))
+    ) {
       const priorModAction = await getCachedModAction(contentTargetId, context);
       const adminActionTime = event.actionedAt instanceof Date ? event.actionedAt.getTime() : undefined;
       if (priorModAction) {
@@ -369,7 +392,40 @@ export async function checkModAction(event: ModAction, context: TriggerContext) 
         ) {
           logger.cache.info(`Ignored cached mod action for ${contentTargetId}: occurred after Admin action`);
         } else {
-          priorModActionNote = ` (${formatPriorModAction(priorModAction)})`;
+          let reRemoved = false;
+          if (
+            settings.protectModRemovals &&
+            isAdminApproval &&
+            REMOVAL_MOD_ACTIONS.has(priorModAction.action) &&
+            priorModAction.moderator.toLowerCase() !== "reddit"
+          ) {
+            const isSpam = priorModAction.action === "spamlink" || priorModAction.action === "spamcomment";
+            const markerKey = `app_reremove:${contentTargetId}`;
+            try {
+              await context.redis.set(markerKey, "1", {
+                expiration: new Date(Date.now() + APP_REREMOVE_MARKER_TTL_SECONDS * 1000),
+              });
+            } catch (e) {
+              logger.action.error(`Error setting re-removal marker ${markerKey}`, e);
+            }
+            try {
+              await context.reddit.remove(contentTargetId as `t1_${string}` | `t3_${string}`, isSpam);
+              reRemoved = true;
+              logger.action.info(
+                `Re-removed ${contentTargetId} (previously ${priorModAction.action} by ${priorModAction.moderator})`
+              );
+            } catch (e) {
+              logger.action.error(`Error re-removing ${contentTargetId} after Admin ${action}`, e);
+              if (typeof context.redis.del === "function") {
+                try {
+                  await context.redis.del(markerKey);
+                } catch {
+                  // Best-effort marker cleanup
+                }
+              }
+            }
+          }
+          priorModActionNote = ` (${formatPriorModAction(priorModAction)}${reRemoved ? "; re-removed by Admin Tattler" : ""})`;
         }
       }
     }
@@ -1145,10 +1201,16 @@ async function cacheModAction(event: ModAction, context: TriggerContext): Promis
   const timestamp = event.actionedAt instanceof Date ? event.actionedAt.getTime() : undefined;
   const value: CachedModAction =
     timestamp !== undefined ? { action, moderator, timestamp } : { action, moderator };
+  const isRedditSystem = moderator.toLowerCase() === "reddit";
   try {
-    await context.redis.set(key, JSON.stringify(value), {
-      expiration: new Date(Date.now() + CACHE_DURATION * 1000),
+    const written = await context.redis.set(key, JSON.stringify(value), {
+      ...(isRedditSystem ? { nx: true } : {}),
+      expiration: new Date(Date.now() + MOD_ACTION_CACHE_DURATION * 1000),
     });
+    if (isRedditSystem && !written) {
+      logger.cache.debug(`Skipped overwriting ${key} with ${action} by ${moderator}`);
+      return;
+    }
     logger.cache.debug(`Wrote ${key} (${action} by ${moderator}) to Redis`);
   } catch (e) {
     logger.cache.error(`Error writing ${key} to Redis`, e);

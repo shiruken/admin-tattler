@@ -42,6 +42,14 @@ describe("settings", () => {
     const addModNote = findNamedField("addModNote");
     expect(addModNote).toBeDefined();
     expect(addModNote?.defaultValue).toBe(false);
+
+    const protectModRemovals = findNamedField("protectModRemovals");
+    expect(protectModRemovals).toBeDefined();
+    expect(protectModRemovals?.defaultValue).toBe(false);
+    expect(protectModRemovals?.label).toBe("Protect Moderator Removals");
+    expect(protectModRemovals?.helpText).toBe(
+      "Automatically re-remove moderator-removed content if Reddit Admins later approve it."
+    );
   });
 
   describe("parseWebhookURLs", () => {

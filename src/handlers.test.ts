@@ -2403,7 +2403,7 @@ describe("handlers", () => {
       await checkModAction(event, mockContext);
 
       expect(logSpy).toHaveBeenCalledWith(
-        "[action] Ignored removelink by Anti-Evil Operations: all reporting routes and mod notes are disabled"
+        "[action] Ignored removelink by Anti-Evil Operations: all reporting routes, mod notes, and removal protection are disabled"
       );
       expect(createModInboxConversation).not.toHaveBeenCalled();
       expect(redisSet).not.toHaveBeenCalled();
@@ -4689,6 +4689,315 @@ describe("handlers", () => {
       );
       expect(createModInboxConversation).toHaveBeenCalledTimes(prevCalls + 1);
 
+      logSpy.mockRestore();
+      errorSpy.mockRestore();
+    });
+
+    it("protects moderator removals on Admin approval, suppresses [ Redacted ] echoes, caches modaction for 90 days, and handles errors", async () => {
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+        ok: true,
+        status: 200,
+        statusText: "OK",
+      } as Response);
+      const createModInboxConversation = vi.fn().mockResolvedValue("conv_protect");
+      const remove = vi.fn().mockResolvedValue(undefined);
+      const store = new Map<string, string>([["mods", "localmod"]]);
+      const expirations = new Map<string, Date>();
+
+      const redisGet = vi.fn().mockImplementation(async (key: string) => store.get(key));
+      const redisSet = vi.fn().mockImplementation(async (key: string, val: string, opts?: { nx?: boolean; expiration?: Date }) => {
+        if (opts?.nx && store.has(key)) return undefined;
+        store.set(key, val);
+        if (opts?.expiration) expirations.set(key, opts.expiration);
+        return "OK";
+      });
+      const redisDel = vi.fn().mockImplementation(async (...keys: string[]) => {
+        for (const key of keys) store.delete(key);
+      });
+
+      const currentSettings = {
+        sendModmail: true,
+        modmailNotification: false,
+        archiveModmail: false,
+        webhookURL: "https://hooks.slack.com/services/T/B/X, https://discord.com/api/webhooks/1/a",
+        excludeContext: false,
+        addModNote: false,
+        protectModRemovals: true,
+      };
+
+      const mockContext = {
+        settings: { getAll: vi.fn().mockImplementation(async () => ({ ...currentSettings })) },
+        redis: {
+          get: redisGet,
+          set: redisSet,
+          del: redisDel,
+          zAdd: vi.fn().mockResolvedValue(1),
+          zRem: vi.fn().mockResolvedValue(0),
+          zCard: vi.fn().mockResolvedValue(0),
+        },
+        reddit: {
+          remove,
+          getBannedUsers: vi.fn().mockResolvedValue({ all: vi.fn().mockResolvedValue([]) }),
+          modMail: { createModInboxConversation, reply: vi.fn().mockResolvedValue(undefined) },
+        },
+      } as unknown as TriggerContext;
+
+      const t0 = Date.now();
+
+      // 1. Local mod removes comment -> cached in modaction:* with ~90-day TTL
+      await checkModAction(
+        {
+          action: "removecomment",
+          actionedAt: new Date(t0),
+          moderator: { name: "localmod" },
+          subreddit: { id: "t5_testsub", name: "testsub" },
+          targetComment: { id: "t1_prot1", body: "Rule-breaking comment" },
+        } as unknown as ModAction,
+        mockContext
+      );
+      const modActionExp = expirations.get("modaction:t1_prot1");
+      expect(modActionExp).toBeDefined();
+      const ttlDays = (modActionExp!.getTime() - t0) / (1000 * 60 * 60 * 24);
+      expect(ttlDays).toBeGreaterThan(89);
+      expect(ttlDays).toBeLessThan(91);
+
+      // 2. Admin approves that comment -> re-removed (isSpam=false), marker set, all 3 channels annotated
+      await checkModAction(
+        {
+          id: "ModAction_prot_app1",
+          action: "approvecomment",
+          actionedAt: new Date(t0 + 5000),
+          moderator: { name: "Anti-Evil Operations" },
+          subreddit: { id: "t5_testsub", name: "testsub" },
+          targetComment: { id: "t1_prot1", body: "Rule-breaking comment", permalink: "/r/testsub/comments/a/b/prot1/" },
+          targetUser: { name: "someuser" },
+        } as unknown as ModAction,
+        mockContext
+      );
+      expect(remove).toHaveBeenCalledWith("t1_prot1", false);
+      expect(store.get("app_reremove:t1_prot1")).toBe("1");
+      expect(createModInboxConversation.mock.calls[0][0].bodyMarkdown).toContain(
+        "* **Action:** `approvecomment` (Previously removed by u/localmod; re-removed by Admin Tattler)"
+      );
+      const slackBody = JSON.parse(fetchSpy.mock.calls[0][1]?.body as string);
+      expect(slackBody.attachments[0].blocks[0].elements[0].text).toContain(
+        "*Action:* `approvecomment` (Previously removed by u/localmod; re-removed by Admin Tattler)"
+      );
+      const discordBody = JSON.parse(fetchSpy.mock.calls[1][1]?.body as string);
+      expect(discordBody.embeds[0].fields[0].value).toBe(
+        "`approvecomment` (Previously removed by u/localmod; re-removed by Admin Tattler)"
+      );
+
+      // 3. Duplicate follow-up removecomment echoes attributed to "[ Redacted ]" -> both suppressed while marker stays active for TTL
+      createModInboxConversation.mockClear();
+      await checkModAction(
+        {
+          id: "ModAction_prot_echo1",
+          action: "removecomment",
+          actionedAt: new Date(t0 + 6000),
+          moderator: { name: "[ Redacted ]" },
+          subreddit: { id: "t5_testsub", name: "testsub" },
+          targetComment: { id: "t1_prot1", body: "Rule-breaking comment" },
+        } as unknown as ModAction,
+        mockContext
+      );
+      await checkModAction(
+        {
+          id: "ModAction_prot_echo2",
+          action: "removecomment",
+          actionedAt: new Date(t0 + 18000),
+          moderator: { name: "[ Redacted ]" },
+          subreddit: { id: "t5_testsub", name: "testsub" },
+          targetComment: { id: "t1_prot1", body: "Rule-breaking comment" },
+        } as unknown as ModAction,
+        mockContext
+      );
+      expect(store.has("app_reremove:t1_prot1")).toBe(true);
+      expect(createModInboxConversation).not.toHaveBeenCalled();
+      expect(logSpy).toHaveBeenCalledWith(
+        "[action] Ignored self-initiated re-removal on t1_prot1 (attributed to [ Redacted ])"
+      );
+
+      // Echo guard fails open on redis.get error
+      redisGet.mockImplementationOnce(async () => "localmod").mockRejectedValueOnce(new Error("marker get failed"));
+      await checkModAction(
+        {
+          id: "ModAction_prot_marker_get_err",
+          action: "removecomment",
+          actionedAt: new Date(t0 + 8000),
+          moderator: { name: "[ Redacted ]" },
+          subreddit: { id: "t5_testsub", name: "testsub" },
+          targetComment: { id: "t1_prot_geterr", body: "Comment" },
+        } as unknown as ModAction,
+        mockContext
+      );
+      expect(errorSpy).toHaveBeenCalledWith(
+        "[action] Error checking re-removal marker app_reremove:t1_prot_geterr",
+        expect.any(Error)
+      );
+      expect(createModInboxConversation).toHaveBeenCalledTimes(1);
+
+      // 4. AutoModerator spamlink + Admin approvelink in protect-only mode -> re-removes with isSpam=true
+      await checkModAction(
+        {
+          action: "spamlink",
+          actionedAt: new Date(t0),
+          moderator: { name: "AutoModerator" },
+          subreddit: { id: "t5_testsub", name: "testsub" },
+          targetPost: { id: "t3_prot_spam", title: "Spam Post" },
+        } as unknown as ModAction,
+        mockContext
+      );
+      currentSettings.sendModmail = false;
+      currentSettings.webhookURL = "";
+      remove.mockClear();
+      await checkModAction(
+        {
+          id: "ModAction_prot_spam_app",
+          action: "approvelink",
+          actionedAt: new Date(t0 + 5000),
+          moderator: { name: "Anti-Evil Operations" },
+          subreddit: { id: "t5_testsub", name: "testsub" },
+          targetPost: { id: "t3_prot_spam", title: "Spam Post" },
+        } as unknown as ModAction,
+        mockContext
+      );
+      expect(remove).toHaveBeenCalledWith("t3_prot_spam", true);
+
+      // 5. Does NOT re-remove when prior action was by "reddit" or was an approval;
+      //    subsequent "reddit" removal does NOT overwrite an existing AutoModerator removal
+      currentSettings.sendModmail = true;
+      await checkModAction(
+        {
+          action: "removecomment",
+          actionedAt: new Date(t0),
+          moderator: { name: "AutoModerator" },
+          subreddit: { id: "t5_testsub", name: "testsub" },
+          targetComment: { id: "t1_prot_am_then_reddit", body: "AutoMod removed" },
+        } as unknown as ModAction,
+        mockContext
+      );
+      await checkModAction(
+        {
+          action: "removecomment",
+          actionedAt: new Date(t0 + 1000),
+          moderator: { name: "reddit" },
+          subreddit: { id: "t5_testsub", name: "testsub" },
+          targetComment: { id: "t1_prot_am_then_reddit", body: "AutoMod removed" },
+        } as unknown as ModAction,
+        mockContext
+      );
+      expect(JSON.parse(store.get("modaction:t1_prot_am_then_reddit")!)).toMatchObject({
+        action: "removecomment",
+        moderator: "AutoModerator",
+      });
+      remove.mockClear();
+      await checkModAction(
+        {
+          id: "ModAction_prot_am_then_reddit_app",
+          action: "approvecomment",
+          actionedAt: new Date(t0 + 5000),
+          moderator: { name: "Anti-Evil Operations" },
+          subreddit: { id: "t5_testsub", name: "testsub" },
+          targetComment: { id: "t1_prot_am_then_reddit", body: "AutoMod removed" },
+        } as unknown as ModAction,
+        mockContext
+      );
+      expect(remove).toHaveBeenCalledWith("t1_prot_am_then_reddit", false);
+
+      await checkModAction(
+        {
+          action: "removecomment",
+          actionedAt: new Date(t0),
+          moderator: { name: "reddit" },
+          subreddit: { id: "t5_testsub", name: "testsub" },
+          targetComment: { id: "t1_prot_reddit", body: "Reddit filtered" },
+        } as unknown as ModAction,
+        mockContext
+      );
+      await checkModAction(
+        {
+          action: "approvecomment",
+          actionedAt: new Date(t0),
+          moderator: { name: "localmod" },
+          subreddit: { id: "t5_testsub", name: "testsub" },
+          targetComment: { id: "t1_prot_modapp", body: "Mod approved" },
+        } as unknown as ModAction,
+        mockContext
+      );
+      remove.mockClear();
+      await checkModAction(
+        {
+          id: "ModAction_prot_reddit_app",
+          action: "approvecomment",
+          actionedAt: new Date(t0 + 5000),
+          moderator: { name: "Anti-Evil Operations" },
+          subreddit: { id: "t5_testsub", name: "testsub" },
+          targetComment: { id: "t1_prot_reddit", body: "Reddit filtered" },
+        } as unknown as ModAction,
+        mockContext
+      );
+      await checkModAction(
+        {
+          id: "ModAction_prot_modapp_app",
+          action: "approvecomment",
+          actionedAt: new Date(t0 + 5000),
+          moderator: { name: "Anti-Evil Operations" },
+          subreddit: { id: "t5_testsub", name: "testsub" },
+          targetComment: { id: "t1_prot_modapp", body: "Mod approved" },
+        } as unknown as ModAction,
+        mockContext
+      );
+      expect(remove).not.toHaveBeenCalled();
+
+      // 6. Marker set error still calls remove; remove error logs, omits suffix, and cleans up marker (even if del fails)
+      await checkModAction(
+        {
+          action: "removecomment",
+          actionedAt: new Date(t0),
+          moderator: { name: "localmod" },
+          subreddit: { id: "t5_testsub", name: "testsub" },
+          targetComment: { id: "t1_prot_err", body: "Comment" },
+        } as unknown as ModAction,
+        mockContext
+      );
+      const origSetImpl = redisSet.getMockImplementation()!;
+      redisSet.mockImplementation(async (key: string, val: string, opts?: { nx?: boolean; expiration?: Date }) => {
+        if (key === "app_reremove:t1_prot_err") throw new Error("marker set fail");
+        return origSetImpl(key, val, opts);
+      });
+      remove.mockRejectedValueOnce(new Error("remove API 500"));
+      redisDel.mockRejectedValueOnce(new Error("cleanup del fail"));
+      createModInboxConversation.mockClear();
+      await checkModAction(
+        {
+          id: "ModAction_prot_err",
+          action: "approvecomment",
+          actionedAt: new Date(t0 + 5000),
+          moderator: { name: "Anti-Evil Operations" },
+          subreddit: { id: "t5_testsub", name: "testsub" },
+          targetComment: { id: "t1_prot_err", body: "Comment" },
+        } as unknown as ModAction,
+        mockContext
+      );
+      expect(errorSpy).toHaveBeenCalledWith(
+        "[action] Error setting re-removal marker app_reremove:t1_prot_err",
+        expect.any(Error)
+      );
+      expect(errorSpy).toHaveBeenCalledWith(
+        "[action] Error re-removing t1_prot_err after Admin approvecomment",
+        expect.any(Error)
+      );
+      expect(createModInboxConversation.mock.calls[0][0].bodyMarkdown).toContain(
+        "* **Action:** `approvecomment` (Previously removed by u/localmod)"
+      );
+      expect(createModInboxConversation.mock.calls[0][0].bodyMarkdown).not.toContain(
+        "re-removed by Admin Tattler"
+      );
+
+      fetchSpy.mockRestore();
       logSpy.mockRestore();
       errorSpy.mockRestore();
     });
