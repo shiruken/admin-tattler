@@ -3801,54 +3801,14 @@ describe("handlers", () => {
       expect(createModInboxConversation.mock.calls[1][0].bodyMarkdown).not.toContain("(Cached)");
     });
 
-    it("deletes matching app-created Mod Notes on Admin content approvals and handles errors gracefully", async () => {
-      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    it("adds an unlabeled approval Mod Note on Admin content approvals and handles errors gracefully", async () => {
       const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-      const deleteModNote = vi
+      const addModNote = vi
         .fn()
-        .mockResolvedValueOnce(true)
-        .mockResolvedValueOnce(false)
-        .mockRejectedValueOnce(new Error("Delete failed"));
-
-      const getModNotes = vi
-        .fn()
-        .mockReturnValueOnce({
-          all: vi.fn().mockResolvedValue([
-            // Matching app note for t1_reinstated -> deleted (true)
-            {
-              id: "ModNote_match1",
-              operator: { name: "admin-tattler" },
-              userNote: { redditId: "t1_reinstated", note: "Anti-Evil Operations Removal" },
-            },
-            // Human mod note on same comment -> must NOT be deleted
-            {
-              id: "ModNote_human",
-              operator: { name: "localmod" },
-              userNote: { redditId: "t1_reinstated", note: "Manual warning" },
-            },
-            // App note on a different comment -> must NOT be deleted
-            {
-              id: "ModNote_other",
-              operator: { name: "admin-tattler" },
-              userNote: { redditId: "t1_different", note: "Anti-Evil Operations Removal" },
-            },
-            // Second matching app note -> deleteModNote returns false (warns)
-            {
-              id: "ModNote_match2",
-              operator: { name: "Admin-Tattler" },
-              userNote: { redditId: "t1_reinstated", note: "Anti-Evil Operations Removal" },
-            },
-            // Third matching app note -> deleteModNote throws (logs error)
-            {
-              id: "ModNote_match3",
-              operator: { name: "admin-tattler" },
-              userNote: { redditId: "t1_reinstated", note: "Anti-Evil Operations Removal" },
-            },
-          ]),
-        })
-        .mockReturnValueOnce({
-          all: vi.fn().mockRejectedValue(new Error("Fetch notes failed")),
-        });
+        .mockResolvedValueOnce(undefined)
+        .mockResolvedValueOnce(undefined)
+        .mockResolvedValueOnce(undefined)
+        .mockRejectedValueOnce(new Error("Add approval note failed"));
 
       const mockContext = {
         appSlug: "admin-tattler",
@@ -3870,17 +3830,17 @@ describe("handlers", () => {
         },
         reddit: {
           getBannedUsers: vi.fn().mockResolvedValue({ all: vi.fn().mockResolvedValue([]) }),
-          getModNotes,
-          deleteModNote,
+          getModerators: vi.fn().mockResolvedValue({ all: vi.fn().mockResolvedValue([{ username: "localmod" }]) }),
+          addModNote,
         },
       } as unknown as TriggerContext;
 
-      // 1. Admin approvecomment -> deletes only the 3 matching app notes
+      // 1. Anti-Evil Operations approvecomment -> unlabeled "Approved by Anti-Evil Operations" note
       await checkModAction(
         {
           id: "ModAction_approve_note_1",
           action: "approvecomment",
-          moderator: { name: "Reddit Legal" },
+          moderator: { name: "Anti-Evil Operations" },
           subreddit: { id: "t5_testsub", name: "testsub" },
           targetComment: { id: "t1_reinstated", body: "Restored comment" },
           targetUser: { name: "appealed_user" },
@@ -3888,37 +3848,14 @@ describe("handlers", () => {
         mockContext
       );
 
-      expect(getModNotes).toHaveBeenCalledWith({
+      expect(addModNote).toHaveBeenNthCalledWith(1, {
         subreddit: "testsub",
         user: "appealed_user",
-        filter: "NOTE",
-        limit: 100,
+        redditId: "t1_reinstated",
+        note: "Approved by Anti-Evil Operations",
       });
-      expect(deleteModNote).toHaveBeenCalledTimes(3);
-      expect(deleteModNote).toHaveBeenNthCalledWith(1, {
-        subreddit: "testsub",
-        user: "appealed_user",
-        noteId: "ModNote_match1",
-      });
-      expect(deleteModNote).toHaveBeenNthCalledWith(2, {
-        subreddit: "testsub",
-        user: "appealed_user",
-        noteId: "ModNote_match2",
-      });
-      expect(deleteModNote).toHaveBeenNthCalledWith(3, {
-        subreddit: "testsub",
-        user: "appealed_user",
-        noteId: "ModNote_match3",
-      });
-      expect(warnSpy).toHaveBeenCalledWith(
-        "[notify] Failed to delete mod note ModNote_match2 from t1_reinstated"
-      );
-      expect(errorSpy).toHaveBeenCalledWith(
-        "[notify] Error deleting mod note ModNote_match3 from t1_reinstated",
-        expect.any(Error)
-      );
 
-      // 2. Admin approvelink where getModNotes fails -> logs error gracefully
+      // 2. Reddit Legal approvelink -> unlabeled "Approved by Reddit Legal" note
       await checkModAction(
         {
           id: "ModAction_approve_note_2",
@@ -3930,13 +3867,60 @@ describe("handlers", () => {
         } as unknown as ModAction,
         mockContext
       );
+
+      expect(addModNote).toHaveBeenNthCalledWith(2, {
+        subreddit: "testsub",
+        user: "appealed_user",
+        redditId: "t3_reinstated",
+        note: "Approved by Reddit Legal",
+      });
+
+      // 3. Named Admin account approvelink -> unlabeled "Approved by Reddit Admin" note
+      await checkModAction(
+        {
+          id: "ModAction_approve_note_3",
+          action: "approvelink",
+          moderator: { name: "named_admin" },
+          subreddit: { id: "t5_testsub", name: "testsub" },
+          targetPost: { id: "t3_named_admin", title: "Restored post" },
+          targetUser: { name: "appealed_user" },
+        } as unknown as ModAction,
+        mockContext
+      );
+
+      expect(addModNote).toHaveBeenNthCalledWith(3, {
+        subreddit: "testsub",
+        user: "appealed_user",
+        redditId: "t3_named_admin",
+        note: "Approved by Reddit Admin",
+      });
+
+      // 4. addModNote rejects -> logs error gracefully
+      await checkModAction(
+        {
+          id: "ModAction_approve_note_err",
+          action: "approvecomment",
+          moderator: { name: "[ Redacted ]" },
+          subreddit: { id: "t5_testsub", name: "testsub" },
+          targetComment: { id: "t1_note_err", body: "Restored comment" },
+          targetUser: { name: "appealed_user" },
+        } as unknown as ModAction,
+        mockContext
+      );
+
+      expect(addModNote).toHaveBeenNthCalledWith(4, {
+        subreddit: "testsub",
+        user: "appealed_user",
+        redditId: "t1_note_err",
+        note: "Approved by Anti-Evil Operations",
+      });
       expect(errorSpy).toHaveBeenCalledWith(
-        "[notify] Error fetching mod notes for u/appealed_user on t3_reinstated",
+        "[notify] Error adding approval mod note to t1_note_err",
         expect.any(Error)
       );
 
-      // 3. Admin approvecomment on AutoModerator or when addModNote is disabled -> skips getModNotes
-      getModNotes.mockClear();
+      // 5. Admin approvecomment on AutoModerator, [deleted], or when addModNote is disabled -> skips addModNote
+      addModNote.mockClear();
       await checkModAction(
         {
           id: "ModAction_approve_automod",
@@ -3948,7 +3932,18 @@ describe("handlers", () => {
         } as unknown as ModAction,
         mockContext
       );
-      expect(getModNotes).not.toHaveBeenCalled();
+      await checkModAction(
+        {
+          id: "ModAction_approve_deleted_user",
+          action: "approvecomment",
+          moderator: { name: "Reddit Legal" },
+          subreddit: { id: "t5_testsub", name: "testsub" },
+          targetComment: { id: "t1_deleted_user_note", body: "Deleted user comment" },
+          targetUser: { name: "[deleted]" },
+        } as unknown as ModAction,
+        mockContext
+      );
+      expect(addModNote).not.toHaveBeenCalled();
 
       const notesDisabledContext = {
         ...mockContext,
@@ -3979,9 +3974,8 @@ describe("handlers", () => {
         } as unknown as ModAction,
         notesDisabledContext
       );
-      expect(getModNotes).not.toHaveBeenCalled();
+      expect(addModNote).not.toHaveBeenCalled();
 
-      warnSpy.mockRestore();
       errorSpy.mockRestore();
     });
 

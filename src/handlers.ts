@@ -680,63 +680,32 @@ export async function checkModAction(event: ModAction, context: TriggerContext) 
       }
     }
 
-    // Add Mod Note for content removals
-    if (
-      settings.addModNote && user && user.toLowerCase() != "automoderator" && targetID &&
-      (
+    // Add Mod Note for content removals and approvals
+    if (settings.addModNote && user && user.toLowerCase() != "automoderator" && !isDeletedUser && targetID) {
+      if (
         action == "removelink" || action == "spamlink" ||
         action == "removecomment" || action == "spamcomment"
-      )
-    ) {
-      await context.reddit
-        .addModNote({
-          subreddit: subredditName,
-          user: user,
-          redditId: targetID,
-          label: "ABUSE_WARNING",
-          note: (modDisplayName.startsWith("u/") ? "Admin" : modDisplayName) + " Removal",
-        })
-        .then(() => logger.notify.info(`Added mod note to ${targetID}`))
-        .catch((e) => logger.notify.error(`Error adding mod note to ${targetID}`, e));
-    }
-
-    // Delete app-created Mod Note(s) if content is re-approved by Admins
-    if (
-      settings.addModNote && user && user.toLowerCase() != "automoderator" && targetID &&
-      (action == "approvelink" || action == "approvecomment")
-    ) {
-      try {
-        const notes = await context.reddit
-          .getModNotes({
+      ) {
+        await context.reddit
+          .addModNote({
             subreddit: subredditName,
             user: user,
-            filter: "NOTE",
-            limit: 100,
+            redditId: targetID,
+            label: "ABUSE_WARNING",
+            note: (modDisplayName.startsWith("u/") ? "Admin" : modDisplayName) + " Removal",
           })
-          .all();
-        const matchingNotes = notes.filter(
-          (note) =>
-            note.operator.name?.toLowerCase() === appSlugLower &&
-            note.userNote?.redditId === targetID
-        );
-        for (const note of matchingNotes) {
-          await context.reddit
-            .deleteModNote({
-              subreddit: subredditName,
-              user: user,
-              noteId: note.id,
-            })
-            .then((deleted) => {
-              if (deleted) {
-                logger.notify.info(`Deleted mod note ${note.id} from ${targetID}`);
-              } else {
-                logger.notify.warn(`Failed to delete mod note ${note.id} from ${targetID}`);
-              }
-            })
-            .catch((e) => logger.notify.error(`Error deleting mod note ${note.id} from ${targetID}`, e));
-        }
-      } catch (e) {
-        logger.notify.error(`Error fetching mod notes for u/${user} on ${targetID}`, e);
+          .then(() => logger.notify.info(`Added mod note to ${targetID}`))
+          .catch((e) => logger.notify.error(`Error adding mod note to ${targetID}`, e));
+      } else if (action == "approvelink" || action == "approvecomment") {
+        await context.reddit
+          .addModNote({
+            subreddit: subredditName,
+            user: user,
+            redditId: targetID,
+            note: "Approved by " + (modDisplayName.startsWith("u/") ? "Reddit Admin" : modDisplayName),
+          })
+          .then(() => logger.notify.info(`Added approval mod note to ${targetID}`))
+          .catch((e) => logger.notify.error(`Error adding approval mod note to ${targetID}`, e));
       }
     }
 }
