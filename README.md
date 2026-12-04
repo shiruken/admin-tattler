@@ -37,7 +37,7 @@ Get notified when the Reddit Admins action content in your subreddit. Supports M
 
 ### Add Note
 
-Mod Notes can (optionally) be added to users whose content was removed by the Reddit Admins
+Mod Notes can (optionally) be added to users whose content was removed or approved by the Reddit Admins
 
 ![Screenshot of Mod Note added by Admin Tattler](https://raw.githubusercontent.com/shiruken/admin-tattler/main/assets/mod-note.png)
 
@@ -52,10 +52,10 @@ Admin Tattler can (optionally) re-remove posts and comments previously removed b
 
 ## Recent Updates (v0.9)
 
-* Option to automatically re-remove moderator-removed content if Reddit Admins later approve it *(New in v0.9.6)*
+* Add a follow-up Mod Note when Reddit Admins approve content *(New in v0.9.7)*
+* Option to automatically re-remove moderator-removed content if Reddit Admins later approve it
 * Track and display repeat Admin content removal counts per user
 * Thread follow-up Admin actions on the same post or comment into a single Modmail conversation
-* Automatically delete app-created Mod Notes if Admins later approve the content
 * Flag when actioned content was previously removed or approved by moderators
 * Support multiple comma-separated Slack and Discord webhooks
 * Option to route Modmail notifications to the Notifications folder

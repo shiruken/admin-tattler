@@ -1,6 +1,6 @@
 # Privacy Policy
 
-*Last updated: December 2, 2026*
+*Last updated: December 4, 2026*
 
 Admin Tattler is a Reddit Devvit app installed by subreddit moderators to monitor and report Reddit Admin actions in their subreddit. Data on Reddit is governed by the [Reddit Privacy Policy](https://www.reddit.com/policies/privacy-policy).
 
@@ -17,7 +17,7 @@ Admin Tattler stores its data in Reddit's per-subreddit Devvit Redis store. Each
 | **Action deduplication keys** (action IDs, fingerprints, and temporary self-action markers) | Avoid duplicate notifications for the same event or self-initiated re-removals | Up to 24 hours |
 | **Admin removal counts per user** (username, actioned content IDs, timestamps) | Display repeat Admin content removal counts per user in the subreddit | Kept until reversed by Admin approval or the app is uninstalled |
 
-If moderators enable the optional **Add Mod Note** setting, Admin Tattler creates Reddit Mod Notes on actioned users and deletes its own notes if Admins later approve the content. Those notes are stored on Reddit under Reddit's Privacy Policy.
+If moderators enable the optional **Add Mod Note** setting, Admin Tattler creates Reddit Mod Notes on actioned users when Admins remove or approve their content. Those notes are stored on Reddit under Reddit's Privacy Policy.
 
 Runtime logs on Reddit's Devvit platform record basic event details (such as content IDs, usernames, and action types) and do not log raw post or comment text.
 
