@@ -4995,6 +4995,174 @@ describe("handlers", () => {
       logSpy.mockRestore();
       errorSpy.mockRestore();
     });
+
+    it("logs matching Mod Log details for confirmed Admin actions and handles misses and errors", async () => {
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      const debugSpy = vi.spyOn(console, "debug").mockImplementation(() => {});
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      const getModerationLog = vi
+        .fn()
+        // 1. Match by event.id
+        .mockReturnValueOnce({
+          all: vi.fn().mockResolvedValue([
+            {
+              id: "ModAction_log_by_id",
+              moderatorName: "reddit",
+              details: "Sitewide Rule 1.",
+              description: "Violence",
+              target: { id: "t1_log_id" },
+            },
+          ]),
+        })
+        // 2. Empty event.id -> match by target.id, skipping AutoModerator and localmod
+        .mockReturnValueOnce({
+          all: vi.fn().mockResolvedValue([
+            {
+              id: "ModAction_automod",
+              moderatorName: "AutoModerator",
+              details: "automod spam",
+              description: "",
+              target: { id: "t1_log_target" },
+            },
+            {
+              id: "ModAction_reddit_spam",
+              moderatorName: "reddit",
+              details: "Confirm spam",
+              description: undefined,
+              target: { id: "t1_log_target" },
+            },
+          ]),
+        })
+        // 3. User-only action (banuser) -> match by target.author
+        .mockReturnValueOnce({
+          all: vi.fn().mockResolvedValue([
+            {
+              id: "ModAction_ban_match",
+              moderatorName: "Anti-Evil Operations",
+              details: undefined,
+              description: "Sitewide ban",
+              target: { author: "BannedUser" },
+            },
+          ]),
+        })
+        // 4. Targetless action with no matching entry -> debug log
+        .mockReturnValueOnce({
+          all: vi.fn().mockResolvedValue([]),
+        })
+        // 5. API error -> logs error gracefully
+        .mockReturnValueOnce({
+          all: vi.fn().mockRejectedValue(new Error("AboutLog failed")),
+        });
+
+      const mockContext = {
+        appSlug: "admin-tattler",
+        settings: {
+          getAll: vi.fn().mockResolvedValue({
+            sendModmail: true,
+            modmailNotification: false,
+            archiveModmail: false,
+            webhookURL: "",
+            excludeContext: false,
+            addModNote: false,
+          }),
+        },
+        redis: {
+          get: vi.fn().mockImplementation(async (key: string) => (key === "mods" ? "localmod" : undefined)),
+          set: vi.fn().mockResolvedValue("OK"),
+          zAdd: vi.fn().mockResolvedValue(1),
+          zCard: vi.fn().mockResolvedValue(1),
+        },
+        reddit: {
+          getBannedUsers: vi.fn().mockResolvedValue({ all: vi.fn().mockResolvedValue([]) }),
+          modMail: { createModInboxConversation: vi.fn().mockResolvedValue("conv_log") },
+          getModerationLog,
+        },
+      } as unknown as TriggerContext;
+
+      // 1. Match by event.id
+      await checkModAction(
+        {
+          id: "ModAction_log_by_id",
+          action: "removecomment",
+          moderator: { name: "Anti-Evil Operations" },
+          subreddit: { id: "t5_testsub", name: "testsub" },
+          targetComment: { id: "t1_log_id", body: "Rule 1 comment" },
+        } as unknown as ModAction,
+        mockContext
+      );
+      expect(getModerationLog).toHaveBeenNthCalledWith(1, {
+        subredditName: "testsub",
+        type: "removecomment",
+        limit: 10,
+      });
+      expect(logSpy).toHaveBeenCalledWith(
+        '[action] Mod log details for removecomment on t1_log_id: id=ModAction_log_by_id, mod=reddit, details="Sitewide Rule 1.", description="Violence"'
+      );
+
+      // 2. Empty event.id -> match by target.id skipping AutoModerator
+      await checkModAction(
+        {
+          action: "spamcomment",
+          actionedAt: new Date(1700000000000),
+          moderator: { name: "Anti-Evil Operations" },
+          subreddit: { id: "t5_testsub", name: "testsub" },
+          targetComment: { id: "t1_log_target", body: "Spammy comment" },
+        } as unknown as ModAction,
+        mockContext
+      );
+      expect(logSpy).toHaveBeenCalledWith(
+        '[action] Mod log details for spamcomment on t1_log_target: id=ModAction_reddit_spam, mod=reddit, details="Confirm spam", description=""'
+      );
+
+      // 3. User-only action -> match by target.author
+      await checkModAction(
+        {
+          action: "banuser",
+          actionedAt: new Date(1700000005000),
+          moderator: { name: "Anti-Evil Operations" },
+          subreddit: { id: "t5_testsub", name: "testsub" },
+          targetUser: { name: "banneduser" },
+        } as unknown as ModAction,
+        mockContext
+      );
+      expect(logSpy).toHaveBeenCalledWith(
+        '[action] Mod log details for banuser on banneduser: id=ModAction_ban_match, mod=Anti-Evil Operations, details="", description="Sitewide ban"'
+      );
+
+      // 4. Targetless action with no matching entry -> debug log
+      await checkModAction(
+        {
+          id: "ModAction_log_miss",
+          action: "editsettings",
+          moderator: { name: "Anti-Evil Operations" },
+          subreddit: { id: "t5_testsub", name: "testsub" },
+        } as unknown as ModAction,
+        mockContext
+      );
+      expect(debugSpy).toHaveBeenCalledWith(
+        "[debug] [action] No matching mod log entry found for editsettings on testsub (checked 0)"
+      );
+
+      // 5. API failure -> logs error gracefully
+      await checkModAction(
+        {
+          id: "ModAction_log_err",
+          action: "removelink",
+          moderator: { name: "Anti-Evil Operations" },
+          subreddit: { id: "t5_testsub", name: "testsub" },
+          targetPost: { id: "t3_log_err", title: "Post" },
+        } as unknown as ModAction,
+        mockContext
+      );
+      expect(errorSpy).toHaveBeenCalledWith(
+        "[action] Error fetching mod log details for removelink on t3_log_err",
+        expect.any(Error)
+      );
+
+      logSpy.mockRestore();
+      debugSpy.mockRestore();
+      errorSpy.mockRestore();
+    });
   });
 
   describe("isRemovedByReddit and isRedactedContent", () => {

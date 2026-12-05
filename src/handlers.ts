@@ -708,6 +708,16 @@ export async function checkModAction(event: ModAction, context: TriggerContext) 
           .catch((e) => logger.notify.error(`Error adding approval mod note to ${targetID}`, e));
       }
     }
+
+    await logAdminModLogDetails(
+      subredditName,
+      action,
+      event.id,
+      contentTargetId,
+      user,
+      moderators,
+      context
+    );
 }
 
 /**
@@ -1348,6 +1358,65 @@ export function isRedactedContent(text?: string): boolean {
   }
   const trimmed = text.trim();
   return REMOVED_BY_REDDIT_REGEX.test(trimmed) || REDACTED_CONTENT_REGEX.test(trimmed);
+}
+
+/**
+ * Diagnostic helper to log matching Mod Log metadata (`moderatorName`, `details`, `description`)
+ * for confirmed Admin actions without recording raw post or comment text.
+ */
+async function logAdminModLogDetails(
+  subredditName: string,
+  action: string,
+  eventId: string | undefined,
+  contentTargetId: string | undefined,
+  targetUser: string,
+  localModerators: string[],
+  context: TriggerContext
+): Promise<void> {
+  if (typeof context.reddit.getModerationLog !== "function") {
+    return;
+  }
+
+  const labelTarget = contentTargetId || targetUser || subredditName;
+  const localModSet = new Set(localModerators.map((m) => m.toLowerCase()));
+  localModSet.add("automoderator");
+
+  try {
+    type ModLogType = Parameters<typeof context.reddit.getModerationLog>[0]["type"];
+    const entries = await context.reddit
+      .getModerationLog({
+        subredditName,
+        type: action as ModLogType,
+        limit: 10,
+      })
+      .all();
+
+    const isNonLocal = (modName: string) => !localModSet.has(modName.toLowerCase());
+    const match =
+      (eventId ? entries.find((entry) => entry.id === eventId) : undefined) ??
+      (contentTargetId
+        ? entries.find((entry) => entry.target?.id === contentTargetId && isNonLocal(entry.moderatorName))
+        : undefined) ??
+      (targetUser
+        ? entries.find(
+            (entry) =>
+              entry.target?.author?.toLowerCase() === targetUser.toLowerCase() &&
+              isNonLocal(entry.moderatorName)
+          )
+        : undefined);
+
+    if (match) {
+      logger.action.info(
+        `Mod log details for ${action} on ${labelTarget}: id=${match.id}, mod=${match.moderatorName}, details=${JSON.stringify(match.details ?? "")}, description=${JSON.stringify(match.description ?? "")}`
+      );
+    } else {
+      logger.action.debug(
+        `No matching mod log entry found for ${action} on ${labelTarget} (checked ${entries.length})`
+      );
+    }
+  } catch (e) {
+    logger.action.error(`Error fetching mod log details for ${action} on ${labelTarget}`, e);
+  }
 }
 
 /**
