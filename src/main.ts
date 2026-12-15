@@ -1,7 +1,7 @@
 import { Devvit } from '@devvit/public-api';
 import { settings } from './settings.js';
 import { checkModAction, cachePost, cacheComment, cacheModerators } from './handlers.js';
-import { logger } from './logger.js';
+import { isPrereleaseVersion, logger, setDebugEnabled } from './logger.js';
 
 Devvit.configure({
   redditAPI: true,
@@ -33,6 +33,7 @@ Devvit.addTrigger({
 Devvit.addTrigger({
   events: ['AppInstall', 'AppUpgrade'],
   onEvent: async (event, context) => {
+    setDebugEnabled(isPrereleaseVersion(context.appVersion));
     logger.app.info(`Updating cached modlist on ${event.type}`);
     try {
       await cacheModerators(context);

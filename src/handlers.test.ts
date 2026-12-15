@@ -54,6 +54,7 @@ describe("handlers", () => {
     });
 
     it("does not cache post when title or selftext is redacted or deleted", async () => {
+      const consoleLog = vi.spyOn(console, "log").mockImplementation(() => {});
       const consoleDebug = vi.spyOn(console, "debug").mockImplementation(() => {});
       const redisSet = vi.fn();
       const getPostById = vi.fn().mockResolvedValue({
@@ -62,6 +63,7 @@ describe("handlers", () => {
         url: "",
       });
       const mockContext = {
+        appVersion: "0.9.8.1",
         redis: { set: redisSet },
         reddit: { getPostById },
       } as unknown as TriggerContext;
@@ -100,13 +102,34 @@ describe("handlers", () => {
       expect(getPostById).toHaveBeenCalledTimes(2);
       expect(getPostById).toHaveBeenCalledWith("t3_p1");
       expect(getPostById).toHaveBeenCalledWith("t3_p3");
-      expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [PostSubmit] Skipped caching t3_p1: title=[ Removed by Reddit ]");
-      expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [PostSubmit] Skipped caching t3_p2: title=[deleted]");
-      expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [PostSubmit] Skipped caching t3_p3: body=[ Removed by Reddit ]");
-      expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [PostSubmit] Skipped caching t3_p4: title=[removed]");
-      expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [PostSubmit] Skipped caching t3_p5: body=[deleted]");
-      expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [PostSubmit] Skipped caching t3_p6: body=[removed]");
+      expect(consoleLog).toHaveBeenCalledWith("[cache] [PostSubmit] Skipped caching t3_p1: title=[ Removed by Reddit ]");
+      expect(consoleLog).toHaveBeenCalledWith("[cache] [PostSubmit] Skipped caching t3_p2: title=[deleted]");
+      expect(consoleLog).toHaveBeenCalledWith("[cache] [PostSubmit] Skipped caching t3_p3: body=[ Removed by Reddit ]");
+      expect(consoleLog).toHaveBeenCalledWith("[cache] [PostSubmit] Skipped caching t3_p4: title=[removed]");
+      expect(consoleLog).toHaveBeenCalledWith("[cache] [PostSubmit] Skipped caching t3_p5: body=[deleted]");
+      expect(consoleLog).toHaveBeenCalledWith("[cache] [PostSubmit] Skipped caching t3_p6: body=[removed]");
       expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [PostSubmit] Skipped caching t3_p7: deleted=true");
+
+      // In production (non-prerelease), deleted=true debug skip is suppressed while placeholder skips remain info
+      consoleLog.mockClear();
+      consoleDebug.mockClear();
+      const prodContext = {
+        appVersion: "0.9.8",
+        redis: { set: redisSet },
+        reddit: { getPostById },
+      } as unknown as TriggerContext;
+      await cachePost(
+        { post: { id: "t3_p8", title: "Valid Title", selftext: "text", deleted: true } } as PostSubmit,
+        prodContext
+      );
+      await cachePost(
+        { post: { id: "t3_p9", title: "[Removed by Reddit]", selftext: "text" } } as PostSubmit,
+        prodContext
+      );
+      expect(consoleDebug).not.toHaveBeenCalled();
+      expect(consoleLog).toHaveBeenCalledWith("[cache] [PostSubmit] Skipped caching t3_p9: title=[Removed by Reddit]");
+
+      consoleLog.mockRestore();
       consoleDebug.mockRestore();
     });
 
@@ -233,10 +256,12 @@ describe("handlers", () => {
     });
 
     it("does not cache comment when body is redacted or deleted", async () => {
+      const consoleLog = vi.spyOn(console, "log").mockImplementation(() => {});
       const consoleDebug = vi.spyOn(console, "debug").mockImplementation(() => {});
       const redisSet = vi.fn();
       const getCommentById = vi.fn().mockResolvedValue({ body: "[Removed by Reddit]" });
       const mockContext = {
+        appVersion: "0.9.8.1",
         redis: { set: redisSet },
         reddit: { getCommentById },
       } as unknown as TriggerContext;
@@ -261,10 +286,26 @@ describe("handlers", () => {
       expect(redisSet).not.toHaveBeenCalled();
       expect(getCommentById).toHaveBeenCalledTimes(1);
       expect(getCommentById).toHaveBeenCalledWith("t1_c1");
-      expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [CommentSubmit] Skipped caching t1_c1: body=[ Removed by Reddit ]");
-      expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [CommentSubmit] Skipped caching t1_c2: body=[deleted]");
-      expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [CommentSubmit] Skipped caching t1_c3: body=[removed]");
+      expect(consoleLog).toHaveBeenCalledWith("[cache] [CommentSubmit] Skipped caching t1_c1: body=[ Removed by Reddit ]");
+      expect(consoleLog).toHaveBeenCalledWith("[cache] [CommentSubmit] Skipped caching t1_c2: body=[deleted]");
+      expect(consoleLog).toHaveBeenCalledWith("[cache] [CommentSubmit] Skipped caching t1_c3: body=[removed]");
       expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [CommentSubmit] Skipped caching t1_c4: deleted=true");
+
+      consoleLog.mockClear();
+      consoleDebug.mockClear();
+      const prodContext = {
+        appVersion: "0.9.8",
+        redis: { set: redisSet },
+        reddit: { getCommentById },
+      } as unknown as TriggerContext;
+      await cacheComment(
+        { comment: { id: "t1_c5", body: "Valid text", deleted: true } } as CommentSubmit,
+        prodContext
+      );
+      expect(consoleDebug).not.toHaveBeenCalled();
+      expect(consoleLog).not.toHaveBeenCalled();
+
+      consoleLog.mockRestore();
       consoleDebug.mockRestore();
     });
 
@@ -1864,6 +1905,7 @@ describe("handlers", () => {
       let dedupSetCount = 0;
 
       const mockContext = {
+        appVersion: "0.9.8.1",
         settings: {
           getAll: vi.fn().mockResolvedValue(baseSettings),
         },
@@ -2824,7 +2866,7 @@ describe("handlers", () => {
             }),
           },
           redis: {
-            get: vi.fn().mockResolvedValue("localmod"),
+            get: vi.fn().mockImplementation(async (key: string) => (key === "mods" ? "localmod" : undefined)),
             set: vi.fn().mockResolvedValue("OK"),
           },
           reddit: {},
@@ -2899,7 +2941,7 @@ describe("handlers", () => {
             }),
           },
           redis: {
-            get: vi.fn().mockResolvedValue("localmod"),
+            get: vi.fn().mockImplementation(async (key: string) => (key === "mods" ? "localmod" : undefined)),
             set: vi.fn().mockResolvedValue("OK"),
           },
           reddit: {},
@@ -3257,7 +3299,7 @@ describe("handlers", () => {
           }),
         },
         redis: {
-          get: vi.fn().mockResolvedValue("localmod"),
+          get: vi.fn().mockImplementation(async (key: string) => (key === "mods" ? "localmod" : undefined)),
           set: vi.fn().mockResolvedValue("OK"),
         },
         reddit: {},
@@ -3462,7 +3504,8 @@ describe("handlers", () => {
         expect.any(Error)
       );
 
-      // Also verify getCachedModAction handles Redis read errors and returns gracefully
+      // Also verify getCachedModAction handles Redis read errors and malformed JSON gracefully
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
       const createModInboxConversation = vi.fn().mockResolvedValue("conv_err");
       const readErrContext = {
         settings: {
@@ -3479,6 +3522,7 @@ describe("handlers", () => {
           get: vi.fn().mockImplementation(async (key: string) => {
             if (key === "mods") return "localmod";
             if (key === "modaction:t1_readerr") throw new Error("Redis read failed");
+            if (key === "modaction:t1_badjson") return "{not valid json";
             return undefined;
           }),
           set: vi.fn().mockResolvedValue("OK"),
@@ -3510,6 +3554,21 @@ describe("handlers", () => {
         "* **Action:** `removecomment`\n"
       );
 
+      await checkModAction(
+        {
+          id: "ModAction_prior_badjson",
+          action: "removecomment",
+          moderator: { name: "Anti-Evil Operations" },
+          subreddit: { id: "t5_testsub", name: "testsub" },
+          targetComment: { id: "t1_badjson", body: "Comment" },
+        } as unknown as ModAction,
+        readErrContext
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        "[cache] Ignored malformed cached mod action for t1_badjson"
+      );
+
+      warnSpy.mockRestore();
       errorSpy.mockRestore();
     });
 
@@ -3703,8 +3762,8 @@ describe("handlers", () => {
       } as unknown as TriggerContext;
 
       // CommentUpdate / PostUpdate with "[Removed by Reddit]" (no spaces) must NOT overwrite Redis,
-      // and logs event type + redaction reason without raw text
-      const debugSpy = vi.spyOn(console, "debug").mockImplementation(() => {});
+      // and logs event type + redaction reason at info level without raw text
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
       await cacheComment(
         {
           type: "CommentUpdate",
@@ -3732,16 +3791,16 @@ describe("handlers", () => {
         mockCacheContext
       );
       expect(redisSet).not.toHaveBeenCalled();
-      expect(debugSpy).toHaveBeenCalledWith(
-        "[debug] [cache] [CommentUpdate] Skipped caching t1_nospaces: body=[Removed by Reddit]"
+      expect(logSpy).toHaveBeenCalledWith(
+        "[cache] [CommentUpdate] Skipped caching t1_nospaces: body=[Removed by Reddit]"
       );
-      expect(debugSpy).toHaveBeenCalledWith(
-        "[debug] [cache] [CommentUpdate] Skipped caching t1_nospaces_empty: body=[Removed by Reddit]"
+      expect(logSpy).toHaveBeenCalledWith(
+        "[cache] [CommentUpdate] Skipped caching t1_nospaces_empty: body=[Removed by Reddit]"
       );
-      expect(debugSpy).toHaveBeenCalledWith(
-        "[debug] [cache] [PostUpdate] Skipped caching t3_nospaces: title=[Removed by Reddit]"
+      expect(logSpy).toHaveBeenCalledWith(
+        "[cache] [PostUpdate] Skipped caching t3_nospaces: title=[Removed by Reddit]"
       );
-      debugSpy.mockRestore();
+      logSpy.mockRestore();
 
       // Reading a polluted "[Removed by Reddit]" cached comment falls back cleanly instead of showing "(Cached)"
       const createModInboxConversation = vi.fn().mockResolvedValue("conv_polluted");
@@ -4998,7 +5057,6 @@ describe("handlers", () => {
 
     it("logs matching Mod Log details for confirmed Admin actions and handles misses and errors", async () => {
       const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
-      const debugSpy = vi.spyOn(console, "debug").mockImplementation(() => {});
       const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
       const getModerationLog = vi
         .fn()
@@ -5129,7 +5187,7 @@ describe("handlers", () => {
         '[action] Mod log details for banuser on banneduser: id=ModAction_ban_match, mod=Anti-Evil Operations, details="", description="Sitewide ban"'
       );
 
-      // 4. Targetless action with no matching entry -> debug log
+      // 4. Targetless action with no matching entry -> info log
       await checkModAction(
         {
           id: "ModAction_log_miss",
@@ -5139,8 +5197,8 @@ describe("handlers", () => {
         } as unknown as ModAction,
         mockContext
       );
-      expect(debugSpy).toHaveBeenCalledWith(
-        "[debug] [action] No matching mod log entry found for editsettings on testsub (checked 0)"
+      expect(logSpy).toHaveBeenCalledWith(
+        "[action] No matching mod log entry found for editsettings on testsub (checked 0)"
       );
 
       // 5. API failure -> logs error gracefully
@@ -5160,7 +5218,6 @@ describe("handlers", () => {
       );
 
       logSpy.mockRestore();
-      debugSpy.mockRestore();
       errorSpy.mockRestore();
     });
   });

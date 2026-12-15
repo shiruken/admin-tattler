@@ -2,7 +2,7 @@ import { TriggerContext } from "@devvit/public-api";
 import { CommentSubmit, CommentUpdate, ModAction, PostSubmit, PostUpdate } from '@devvit/protos';
 import { CachedModAction, CachedPostData } from "./types.js";
 import { getValidatedSettings, parseWebhookURLs } from "./settings.js";
-import { logger } from "./logger.js";
+import { isPrereleaseVersion, logger, setDebugEnabled } from "./logger.js";
 
 const CACHE_DURATION = 60*60*24*30; // 30 days
 const MOD_ACTION_CACHE_DURATION = 60*60*24*90; // 90 days
@@ -25,6 +25,7 @@ const TRUNCATION_SUFFIX = " [Truncated]";
  * @param context A TriggerContext object
  */
 export async function checkModAction(event: ModAction, context: TriggerContext) {
+  setDebugEnabled(isPrereleaseVersion(context.appVersion));
   const action = event.action;
   if (!action) {
     throw new Error('Missing `action` from ModActionTrigger event');
@@ -79,7 +80,7 @@ export async function checkModAction(event: ModAction, context: TriggerContext) 
   // Ignore actions performed by this app itself (e.g. addnote)
   const appSlugLower = (context.appSlug || "admin-tattler").toLowerCase();
   if (modLower === appSlugLower) {
-    logger.action.debug(`Ignored ${action} by app account u/${moderatorName}`);
+    logger.action.info(`Ignored ${action} by app account u/${moderatorName}`);
     return;
   }
 
@@ -102,10 +103,8 @@ export async function checkModAction(event: ModAction, context: TriggerContext) 
   let isMod = moderators.some((m) => m.toLowerCase() === modLower);
 
   // Check if acting moderator is NOT in modlist (or simulated admin during playtest)
-  // Devvit playtest versions contain a 4th prerelease segment (e.g. 0.8.1.2) or a hyphen
-  const isPrerelease = (v?: string) => Boolean(v && (v.includes("-") || v.split(".").length > 3));
   const isPlaytestDev =
-    subredditName === "admin_tattler_dev" && isPrerelease(context.appVersion);
+    subredditName === "admin_tattler_dev" && isPrereleaseVersion(context.appVersion);
 
   if (isMod && !isPlaytestDev) {
     await cacheModAction(event, context);
@@ -253,7 +252,7 @@ export async function checkModAction(event: ModAction, context: TriggerContext) 
     }
   }
 
-  logger.action.info(`Detected ${action} by ${moderatorName}`);
+  logger.action.info(`Detected ${action} by ${moderatorName} (${moderators.length} cached mods)`);
 
     let targetID: `t1_${string}` | `t3_${string}` | undefined = undefined;
     let permalink = "";
@@ -729,6 +728,7 @@ export async function cachePost(
   event: (PostSubmit | PostUpdate) & { type?: "PostSubmit" | "PostUpdate" },
   context: TriggerContext
 ) {
+  setDebugEnabled(isPrereleaseVersion(context.appVersion));
   const post = event.post;
   if (post && post.title) {
     const eventType = event.type ?? ("previousBody" in event ? "PostUpdate" : "PostSubmit");
@@ -759,7 +759,11 @@ export async function cachePost(
 
     if (post.deleted || isRedactedContent(title) || isRedactedContent(body)) {
       const reason = describeSkipReason(post.deleted, { title, body });
-      logger.cache.debug(`[${eventType}] Skipped caching ${post.id}: ${reason}`);
+      if (post.deleted) {
+        logger.cache.debug(`[${eventType}] Skipped caching ${post.id}: ${reason}`);
+      } else {
+        logger.cache.info(`[${eventType}] Skipped caching ${post.id}: ${reason}`);
+      }
       return;
     }
 
@@ -814,6 +818,7 @@ export async function cacheComment(
   event: (CommentSubmit | CommentUpdate) & { type?: "CommentSubmit" | "CommentUpdate" },
   context: TriggerContext
 ) {
+  setDebugEnabled(isPrereleaseVersion(context.appVersion));
   const comment = event.comment;
   if (comment && comment.body) {
     const eventType = event.type ?? ("previousBody" in event ? "CommentUpdate" : "CommentSubmit");
@@ -834,7 +839,11 @@ export async function cacheComment(
 
     if (comment.deleted || isRedactedContent(body)) {
       const reason = describeSkipReason(comment.deleted, { body });
-      logger.cache.debug(`[${eventType}] Skipped caching ${comment.id}: ${reason}`);
+      if (comment.deleted) {
+        logger.cache.debug(`[${eventType}] Skipped caching ${comment.id}: ${reason}`);
+      } else {
+        logger.cache.info(`[${eventType}] Skipped caching ${comment.id}: ${reason}`);
+      }
       return;
     }
 
@@ -1088,7 +1097,7 @@ async function updateAdminRemovalCount(
   try {
     if (REMOVAL_MOD_ACTIONS.has(action)) {
       await context.redis.zAdd(key, { member: targetId, score });
-      logger.cache.debug(`Recorded Admin removal ${targetId} in ${key}`);
+      logger.cache.info(`Recorded Admin removal ${targetId} in ${key}`);
     } else {
       const removed = await context.redis.zRem(key, [targetId]);
       if (removed > 0) {
@@ -1230,7 +1239,7 @@ async function getCachedModAction(
       };
     }
   } catch {
-    logger.cache.debug(`Ignored malformed cached mod action for ${targetId}`);
+    logger.cache.warn(`Ignored malformed cached mod action for ${targetId}`);
   }
   return undefined;
 }
@@ -1410,7 +1419,7 @@ async function logAdminModLogDetails(
         `Mod log details for ${action} on ${labelTarget}: id=${match.id}, mod=${match.moderatorName}, details=${JSON.stringify(match.details ?? "")}, description=${JSON.stringify(match.description ?? "")}`
       );
     } else {
-      logger.action.debug(
+      logger.action.info(
         `No matching mod log entry found for ${action} on ${labelTarget} (checked ${entries.length})`
       );
     }

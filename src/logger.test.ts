@@ -1,17 +1,32 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { createLogger, logger } from "./logger.js";
+import { createLogger, isDebugEnabled, isPrereleaseVersion, logger, setDebugEnabled } from "./logger.js";
 
 describe("logger", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    setDebugEnabled(false);
   });
 
-  it("prefixes debug logs and calls console.debug", () => {
+  it("suppresses debug logs when disabled and prefixes them when enabled", () => {
     const debugSpy = vi.spyOn(console, "debug").mockImplementation(() => {});
     const customLogger = createLogger("action");
 
+    expect(isDebugEnabled()).toBe(false);
+    customLogger.debug("suppressed message");
+    expect(debugSpy).not.toHaveBeenCalled();
+
+    setDebugEnabled(true);
+    expect(isDebugEnabled()).toBe(true);
     customLogger.debug("test debug message", { extra: 1 });
     expect(debugSpy).toHaveBeenCalledWith("[debug] [action] test debug message", { extra: 1 });
+  });
+
+  it("detects prerelease playtest versions accurately", () => {
+    expect(isPrereleaseVersion("0.9.8.1")).toBe(true);
+    expect(isPrereleaseVersion("0.9.8-0")).toBe(true);
+    expect(isPrereleaseVersion("0.9.8")).toBe(false);
+    expect(isPrereleaseVersion("")).toBe(false);
+    expect(isPrereleaseVersion(undefined)).toBe(false);
   });
 
   it("prefixes info logs and calls console.log", () => {
