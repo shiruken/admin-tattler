@@ -285,8 +285,9 @@ export async function checkModAction(event: ModAction, context: TriggerContext) 
         title = targetPost.title;
       }
 
+      let cachedPost: CachedPostData | undefined;
       if (isRemovedByReddit(title) || isRemovedByReddit(body)) {
-        let cachedPost = await getCachedPost(targetPost.id, context);
+        cachedPost = await getCachedPost(targetPost.id, context);
         if (!cachedPost && createdAt && Math.abs(Date.now() - createdAt) < RECENT_SUBMISSION_RETRY_WINDOW_MS) {
           logger.cache.info(`Post ${targetPost.id} was recently created; retrying cache lookup in 1s`);
           await sleep(RETRY_DELAY_MS);
@@ -309,9 +310,9 @@ export async function checkModAction(event: ModAction, context: TriggerContext) 
       }
 
       if (isRemovedByReddit(title)) {
-        title = formatRemovedFallback(createdAt);
+        title = formatRemovedFallback(createdAt, Boolean(cachedPost && isRemovedByReddit(cachedPost.title)));
       } else if (isRemovedByReddit(body)) {
-        body = formatRemovedFallback(createdAt);
+        body = formatRemovedFallback(createdAt, Boolean(cachedPost && isRemovedByReddit(cachedPost.body)));
       }
     }
 
@@ -336,7 +337,7 @@ export async function checkModAction(event: ModAction, context: TriggerContext) 
             body = cachedComment;
             usedCachedBody = true;
           } else {
-            body = formatRemovedFallback(createdAt);
+            body = formatRemovedFallback(createdAt, Boolean(cachedComment && isRemovedByReddit(cachedComment)));
           }
         }
       }
@@ -737,6 +738,7 @@ export async function cachePost(
     let url = post.url;
 
     // Work around Reddit trigger quirk where payloads arrive as "[Removed by Reddit]" even when live content is intact
+    let liveFetchFailed = false;
     if (!post.deleted && (isRemovedByReddit(title) || isRemovedByReddit(body))) {
       try {
         const livePost = await context.reddit.getPostById(post.id);
@@ -753,8 +755,31 @@ export async function cachePost(
           logger.cache.info(`[${eventType}] Recovered live post data for ${post.id} from redacted trigger payload`);
         }
       } catch (e) {
+        liveFetchFailed = true;
         logger.cache.warn(`[${eventType}] Error fetching live post ${post.id} after redacted trigger payload`, e);
       }
+    }
+
+    const hasRemovedByReddit = isRemovedByReddit(title) || isRemovedByReddit(body);
+    const hasDeletedOrRemoved =
+      Boolean(post.deleted) ||
+      (Boolean(title) && REDACTED_CONTENT_REGEX.test(title.trim())) ||
+      (Boolean(body) && REDACTED_CONTENT_REGEX.test(body.trim()));
+    if (eventType === "PostSubmit" && hasRemovedByReddit && !hasDeletedOrRemoved && !liveFetchFailed) {
+      const data: CachedPostData = {
+        title,
+        body,
+        url
+      };
+      const reason = describeSkipReason(post.deleted, { title, body });
+      await context.redis
+        .set(post.id, JSON.stringify(data), {
+          nx: true,
+          expiration: new Date(Date.now() + CACHE_DURATION * 1000),
+        })
+        .then(() => logger.cache.info(`[${eventType}] Cached redacted placeholder for ${post.id}: ${reason}`))
+        .catch((e) => logger.cache.error(`[${eventType}] Error writing ${post.id} to Redis`, e));
+      return;
     }
 
     if (post.deleted || isRedactedContent(title) || isRedactedContent(body)) {
@@ -799,7 +824,11 @@ async function getCachedPost(post_id: string, context: TriggerContext): Promise<
   if (value) {
     try {
       cachedPost = JSON.parse(value);
-      logger.cache.info(`Retrieved cached post data for ${post_id}`);
+      if (cachedPost && (isRemovedByReddit(cachedPost.title) || isRemovedByReddit(cachedPost.body))) {
+        logger.cache.info(`Cached post ${post_id} was redacted before caching`);
+      } else {
+        logger.cache.info(`Retrieved cached post data for ${post_id}`);
+      }
     } catch (e) {
       logger.cache.error(`Error parsing JSON for ${post_id}`, e);
     }
@@ -825,6 +854,7 @@ export async function cacheComment(
     let body = comment.body;
 
     // Work around Reddit trigger quirk where payloads arrive as "[Removed by Reddit]" even when live content is intact
+    let liveFetchFailed = false;
     if (!comment.deleted && isRemovedByReddit(body)) {
       try {
         const liveComment = await context.reddit.getCommentById(comment.id);
@@ -833,8 +863,21 @@ export async function cacheComment(
           logger.cache.info(`[${eventType}] Recovered live comment text for ${comment.id} from redacted trigger payload`);
         }
       } catch (e) {
+        liveFetchFailed = true;
         logger.cache.warn(`[${eventType}] Error fetching live comment ${comment.id} after redacted trigger payload`, e);
       }
+    }
+
+    if (eventType === "CommentSubmit" && !comment.deleted && isRemovedByReddit(body) && !liveFetchFailed) {
+      const reason = describeSkipReason(comment.deleted, { body });
+      await context.redis
+        .set(comment.id, body, {
+          nx: true,
+          expiration: new Date(Date.now() + CACHE_DURATION * 1000),
+        })
+        .then(() => logger.cache.info(`[${eventType}] Cached redacted placeholder for ${comment.id}: ${reason}`))
+        .catch((e) => logger.cache.error(`[${eventType}] Error writing ${comment.id} to Redis`, e));
+      return;
     }
 
     if (comment.deleted || isRedactedContent(body)) {
@@ -871,7 +914,11 @@ async function getCachedComment(comment_id: string, context: TriggerContext): Pr
     return undefined;
   }
   if (cachedComment) {
-    logger.cache.info(`Retrieved cached comment data for ${comment_id}`);
+    if (isRemovedByReddit(cachedComment)) {
+      logger.cache.info(`Cached comment ${comment_id} was redacted before caching`);
+    } else {
+      logger.cache.info(`Retrieved cached comment data for ${comment_id}`);
+    }
   } else {
     logger.cache.info(`No cached comment data found for ${comment_id}`);
   }
@@ -1429,17 +1476,23 @@ async function logAdminModLogDetails(
 }
 
 /**
- * Format fallback text for content removed by Reddit that was not found in cache
+ * Format fallback text for content removed by Reddit when original text is unavailable
  * @param createdAt Optional creation timestamp in milliseconds
+ * @param redactedBeforeCaching Whether Reddit had already redacted the content at submission time
  * @returns Formatted fallback text string
  */
-export function formatRemovedFallback(createdAt?: number): string {
+export function formatRemovedFallback(createdAt?: number, redactedBeforeCaching = false): string {
   if (createdAt) {
     const dateStr = new Date(createdAt).toLocaleDateString("fr-CA");
+    if (redactedBeforeCaching) {
+      return `[ Removed by Reddit ] (Submitted ${dateStr}, redacted before caching)`;
+    }
     if (Date.now() - createdAt > CACHE_DURATION * 1000) {
       return `[ Removed by Reddit ] (Submitted ${dateStr}, exceeds 30-day cache)`;
     }
     return `[ Removed by Reddit ] (Submitted ${dateStr}, not cached)`;
   }
-  return "[ Removed by Reddit ] (Not cached)";
+  return redactedBeforeCaching
+    ? "[ Removed by Reddit ] (Redacted before caching)"
+    : "[ Removed by Reddit ] (Not cached)";
 }

@@ -53,10 +53,15 @@ describe("handlers", () => {
       expect(redisSet).not.toHaveBeenCalled();
     });
 
-    it("does not cache post when title or selftext is redacted or deleted", async () => {
+    it("caches redacted [Removed by Reddit] placeholders on PostSubmit with nx while skipping deleted/removed posts", async () => {
       const consoleLog = vi.spyOn(console, "log").mockImplementation(() => {});
       const consoleDebug = vi.spyOn(console, "debug").mockImplementation(() => {});
-      const redisSet = vi.fn();
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      const redisSet = vi
+        .fn()
+        .mockResolvedValueOnce("OK")
+        .mockResolvedValueOnce("OK")
+        .mockRejectedValueOnce(new Error("Redis write failed"));
       const getPostById = vi.fn().mockResolvedValue({
         title: "[Removed by Reddit]",
         body: "[Removed by Reddit]",
@@ -97,20 +102,33 @@ describe("handlers", () => {
         mockContext
       );
 
-      expect(redisSet).not.toHaveBeenCalled();
+      // Confirmed redacted PostSubmits (t3_p1, t3_p3) write with nx: true; [deleted]/[removed]/deleted:true are skipped
+      expect(redisSet).toHaveBeenCalledTimes(2);
+      expect(redisSet).toHaveBeenNthCalledWith(
+        1,
+        "t3_p1",
+        JSON.stringify({ title: "[ Removed by Reddit ]", body: "text" }),
+        { nx: true, expiration: expect.any(Date) }
+      );
+      expect(redisSet).toHaveBeenNthCalledWith(
+        2,
+        "t3_p3",
+        JSON.stringify({ title: "Valid Title", body: "[ Removed by Reddit ]" }),
+        { nx: true, expiration: expect.any(Date) }
+      );
       // Only "[ Removed by Reddit ]" posts trigger live lookup, never [deleted]/[removed]/deleted:true
       expect(getPostById).toHaveBeenCalledTimes(2);
       expect(getPostById).toHaveBeenCalledWith("t3_p1");
       expect(getPostById).toHaveBeenCalledWith("t3_p3");
-      expect(consoleLog).toHaveBeenCalledWith("[cache] [PostSubmit] Skipped caching t3_p1: title=[ Removed by Reddit ]");
+      expect(consoleLog).toHaveBeenCalledWith("[cache] [PostSubmit] Cached redacted placeholder for t3_p1: title=[ Removed by Reddit ]");
       expect(consoleLog).toHaveBeenCalledWith("[cache] [PostSubmit] Skipped caching t3_p2: title=[deleted]");
-      expect(consoleLog).toHaveBeenCalledWith("[cache] [PostSubmit] Skipped caching t3_p3: body=[ Removed by Reddit ]");
+      expect(consoleLog).toHaveBeenCalledWith("[cache] [PostSubmit] Cached redacted placeholder for t3_p3: body=[ Removed by Reddit ]");
       expect(consoleLog).toHaveBeenCalledWith("[cache] [PostSubmit] Skipped caching t3_p4: title=[removed]");
       expect(consoleLog).toHaveBeenCalledWith("[cache] [PostSubmit] Skipped caching t3_p5: body=[deleted]");
       expect(consoleLog).toHaveBeenCalledWith("[cache] [PostSubmit] Skipped caching t3_p6: body=[removed]");
       expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [PostSubmit] Skipped caching t3_p7: deleted=true");
 
-      // In production (non-prerelease), deleted=true debug skip is suppressed while placeholder skips remain info
+      // In production (non-prerelease), deleted=true debug skip is suppressed while Redis write errors log at error
       consoleLog.mockClear();
       consoleDebug.mockClear();
       const prodContext = {
@@ -127,10 +145,14 @@ describe("handlers", () => {
         prodContext
       );
       expect(consoleDebug).not.toHaveBeenCalled();
-      expect(consoleLog).toHaveBeenCalledWith("[cache] [PostSubmit] Skipped caching t3_p9: title=[Removed by Reddit]");
+      expect(consoleError).toHaveBeenCalledWith(
+        "[cache] [PostSubmit] Error writing t3_p9 to Redis",
+        expect.any(Error)
+      );
 
       consoleLog.mockRestore();
       consoleDebug.mockRestore();
+      consoleError.mockRestore();
     });
 
     it("recovers live post content when trigger payload is redacted as [Removed by Reddit] and handles API errors", async () => {
@@ -255,10 +277,14 @@ describe("handlers", () => {
       expect(redisSet).not.toHaveBeenCalled();
     });
 
-    it("does not cache comment when body is redacted or deleted", async () => {
+    it("caches redacted [Removed by Reddit] placeholder on CommentSubmit with nx while skipping deleted/removed comments", async () => {
       const consoleLog = vi.spyOn(console, "log").mockImplementation(() => {});
       const consoleDebug = vi.spyOn(console, "debug").mockImplementation(() => {});
-      const redisSet = vi.fn();
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      const redisSet = vi
+        .fn()
+        .mockResolvedValueOnce("OK")
+        .mockRejectedValueOnce(new Error("Redis write failed"));
       const getCommentById = vi.fn().mockResolvedValue({ body: "[Removed by Reddit]" });
       const mockContext = {
         appVersion: "0.9.8.1",
@@ -283,10 +309,14 @@ describe("handlers", () => {
         mockContext
       );
 
-      expect(redisSet).not.toHaveBeenCalled();
+      expect(redisSet).toHaveBeenCalledTimes(1);
+      expect(redisSet).toHaveBeenCalledWith("t1_c1", "[ Removed by Reddit ]", {
+        nx: true,
+        expiration: expect.any(Date),
+      });
       expect(getCommentById).toHaveBeenCalledTimes(1);
       expect(getCommentById).toHaveBeenCalledWith("t1_c1");
-      expect(consoleLog).toHaveBeenCalledWith("[cache] [CommentSubmit] Skipped caching t1_c1: body=[ Removed by Reddit ]");
+      expect(consoleLog).toHaveBeenCalledWith("[cache] [CommentSubmit] Cached redacted placeholder for t1_c1: body=[ Removed by Reddit ]");
       expect(consoleLog).toHaveBeenCalledWith("[cache] [CommentSubmit] Skipped caching t1_c2: body=[deleted]");
       expect(consoleLog).toHaveBeenCalledWith("[cache] [CommentSubmit] Skipped caching t1_c3: body=[removed]");
       expect(consoleDebug).toHaveBeenCalledWith("[debug] [cache] [CommentSubmit] Skipped caching t1_c4: deleted=true");
@@ -302,11 +332,20 @@ describe("handlers", () => {
         { comment: { id: "t1_c5", body: "Valid text", deleted: true } } as CommentSubmit,
         prodContext
       );
+      await cacheComment(
+        { comment: { id: "t1_c6", body: "[Removed by Reddit]" } } as CommentSubmit,
+        prodContext
+      );
       expect(consoleDebug).not.toHaveBeenCalled();
       expect(consoleLog).not.toHaveBeenCalled();
+      expect(consoleError).toHaveBeenCalledWith(
+        "[cache] [CommentSubmit] Error writing t1_c6 to Redis",
+        expect.any(Error)
+      );
 
       consoleLog.mockRestore();
       consoleDebug.mockRestore();
+      consoleError.mockRestore();
     });
 
     it("recovers live comment text when trigger payload is redacted as [Removed by Reddit] and handles API errors", async () => {
@@ -1399,7 +1438,7 @@ describe("handlers", () => {
 
     it("formats uncached removed comment within 30 days with submission date", async () => {
       const createModInboxConversation = vi.fn().mockResolvedValue(undefined);
-      const recentTimestamp = new Date("2026-11-15T12:00:00Z").getTime();
+      const recentTimestamp = Date.now() - 5 * 24 * 60 * 60 * 1000;
 
       const mockContext = {
         settings: {
@@ -1492,7 +1531,7 @@ describe("handlers", () => {
 
     it("formats uncached removed post when only body was removed", async () => {
       const createModInboxConversation = vi.fn().mockResolvedValue(undefined);
-      const recentTimestamp = new Date("2026-11-16T12:00:00Z").getTime();
+      const recentTimestamp = Date.now() - 5 * 24 * 60 * 60 * 1000;
 
       const mockContext = {
         settings: {
@@ -1656,7 +1695,7 @@ describe("handlers", () => {
     it("handles Redis read errors in getCachedPost gracefully and falls back to un-cached formatting", async () => {
       const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
       const createModInboxConversation = vi.fn().mockResolvedValue(undefined);
-      const recentTimestamp = new Date("2026-11-16T12:00:00Z").getTime();
+      const recentTimestamp = Date.now() - 5 * 24 * 60 * 60 * 1000;
 
       const mockContext = {
         settings: {
@@ -1696,14 +1735,15 @@ describe("handlers", () => {
         expect.any(Error)
       );
       const modmailArgs = createModInboxConversation.mock.calls[0][0];
-      expect(modmailArgs.bodyMarkdown).toContain("[ Removed by Reddit ] (Submitted 2026-11-16, not cached)");
+      const expectedDate = new Date(recentTimestamp).toLocaleDateString("fr-CA");
+      expect(modmailArgs.bodyMarkdown).toContain(`[ Removed by Reddit ] (Submitted ${expectedDate}, not cached)`);
       errorSpy.mockRestore();
     });
 
     it("handles Redis read errors in getCachedComment gracefully and falls back to un-cached formatting", async () => {
       const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
       const createModInboxConversation = vi.fn().mockResolvedValue(undefined);
-      const recentTimestamp = new Date("2026-11-16T12:00:00Z").getTime();
+      const recentTimestamp = Date.now() - 5 * 24 * 60 * 60 * 1000;
 
       const mockContext = {
         settings: {
@@ -1743,7 +1783,8 @@ describe("handlers", () => {
         expect.any(Error)
       );
       const modmailArgs = createModInboxConversation.mock.calls[0][0];
-      expect(modmailArgs.bodyMarkdown).toContain("[ Removed by Reddit ] (Submitted 2026-11-16, not cached)");
+      const expectedDate = new Date(recentTimestamp).toLocaleDateString("fr-CA");
+      expect(modmailArgs.bodyMarkdown).toContain(`[ Removed by Reddit ] (Submitted ${expectedDate}, not cached)`);
       errorSpy.mockRestore();
     });
 
@@ -3787,7 +3828,10 @@ describe("handlers", () => {
         mockCacheContext
       );
       await cachePost(
-        { post: { id: "t3_nospaces_body", title: "Valid title", selftext: "[Removed by Reddit]", url: "", deleted: false } } as unknown as PostSubmit,
+        {
+          type: "PostUpdate",
+          post: { id: "t3_nospaces_body", title: "Valid title", selftext: "[Removed by Reddit]", url: "", deleted: false },
+        } as unknown as PostSubmit,
         mockCacheContext
       );
       expect(redisSet).not.toHaveBeenCalled();
@@ -3802,8 +3846,10 @@ describe("handlers", () => {
       );
       logSpy.mockRestore();
 
-      // Reading a polluted "[Removed by Reddit]" cached comment falls back cleanly instead of showing "(Cached)"
+      // Reading a cached "[Removed by Reddit]" placeholder reports "redacted before caching" without "(Cached)" or 1s retry
       const createModInboxConversation = vi.fn().mockResolvedValue("conv_polluted");
+      const nowMs = Date.now();
+      const todayStr = new Date(nowMs).toLocaleDateString("fr-CA");
       const pollutedContext = {
         settings: {
           getAll: vi.fn().mockResolvedValue({
@@ -3820,6 +3866,7 @@ describe("handlers", () => {
             if (key === "mods") return "localmod";
             if (key === "t1_polluted") return "[Removed by Reddit]";
             if (key === "t3_polluted") return JSON.stringify({ title: "[Removed by Reddit]", body: "[deleted]", url: "" });
+            if (key === "t3_body_redacted") return JSON.stringify({ title: "Visible Title", body: "[Removed by Reddit]", url: "" });
             return undefined;
           }),
           set: vi.fn().mockResolvedValue("OK"),
@@ -3835,14 +3882,18 @@ describe("handlers", () => {
           action: "removecomment",
           moderator: { name: "Anti-Evil Operations" },
           subreddit: { id: "t5_testsub", name: "testsub" },
-          targetComment: { id: "t1_polluted", body: "[Removed by Reddit]" },
+          targetComment: { id: "t1_polluted", body: "[Removed by Reddit]", createdAt: nowMs },
         } as unknown as ModAction,
         pollutedContext
       );
       expect(createModInboxConversation.mock.calls[0][0].bodyMarkdown).toContain(
-        "* **Comment:** [ Removed by Reddit ] (Not cached)"
+        `* **Comment:** [ Removed by Reddit ] (Submitted ${todayStr}, redacted before caching)`
       );
       expect(createModInboxConversation.mock.calls[0][0].bodyMarkdown).not.toContain("(Cached)");
+      // Confirm no 1s retry was performed since the placeholder was already in Redis
+      expect(
+        (pollutedContext.redis.get as ReturnType<typeof vi.fn>).mock.calls.filter(([k]) => k === "t1_polluted")
+      ).toHaveLength(1);
 
       await checkModAction(
         {
@@ -3855,9 +3906,24 @@ describe("handlers", () => {
         pollutedContext
       );
       expect(createModInboxConversation.mock.calls[1][0].bodyMarkdown).toContain(
-        "* **Title:** [ Removed by Reddit ] (Not cached)"
+        "* **Title:** [ Removed by Reddit ] (Redacted before caching)"
       );
       expect(createModInboxConversation.mock.calls[1][0].bodyMarkdown).not.toContain("(Cached)");
+
+      await checkModAction(
+        {
+          id: "ModAction_body_redacted_post",
+          action: "removelink",
+          moderator: { name: "Anti-Evil Operations" },
+          subreddit: { id: "t5_testsub", name: "testsub" },
+          targetPost: { id: "t3_body_redacted", title: "Visible Title", selftext: "[Removed by Reddit]", createdAt: nowMs },
+        } as unknown as ModAction,
+        pollutedContext
+      );
+      expect(createModInboxConversation.mock.calls[2][0].bodyMarkdown).toContain(
+        `* **Body:** [ Removed by Reddit ] (Submitted ${todayStr}, redacted before caching)`
+      );
+      expect(createModInboxConversation.mock.calls[2][0].bodyMarkdown).not.toContain("(Cached)");
     });
 
     it("adds an unlabeled approval Mod Note on Admin content approvals and handles errors gracefully", async () => {
@@ -5286,6 +5352,15 @@ describe("handlers", () => {
 
     it("formats fallback when createdAt is undefined", () => {
       expect(formatRemovedFallback(undefined)).toBe("[ Removed by Reddit ] (Not cached)");
+      expect(formatRemovedFallback(undefined, true)).toBe("[ Removed by Reddit ] (Redacted before caching)");
+    });
+
+    it("formats fallback when content was redacted before caching", () => {
+      const recentTime = Date.now() - 5 * 24 * 60 * 60 * 1000;
+      const expectedDate = new Date(recentTime).toLocaleDateString("fr-CA");
+      expect(formatRemovedFallback(recentTime, true)).toBe(
+        `[ Removed by Reddit ] (Submitted ${expectedDate}, redacted before caching)`
+      );
     });
   });
 });
