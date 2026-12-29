@@ -15,7 +15,8 @@ const APP_REREMOVE_MARKER_TTL_SECONDS = 60*2; // 2 minutes for self-initiated re
 const COMMENT_MOD_ACTIONS = new Set(["removecomment", "spamcomment", "approvecomment"]);
 const POST_MOD_ACTIONS = new Set(["removelink", "spamlink", "approvelink"]);
 const REMOVAL_MOD_ACTIONS = new Set(["removecomment", "spamcomment", "removelink", "spamlink"]);
-const REMOVED_BY_REDDIT_REGEX = /^\[\s*removed by reddit\s*\]$/i;
+const REMOVED_BY_REDDIT_REGEX =
+  /^\[\s*removed by reddit(?:\s+(?:on account of|in response to)\s+(?:[^[\]\r\n]|\[[^[\]\r\n]*\]\([^)\r\n]*\))+)?\s*\]$/i;
 const REDACTED_CONTENT_REGEX = /^\[\s*(?:deleted|removed)\s*\]$/i;
 const TRUNCATION_SUFFIX = " [Truncated]";
 

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { cacheComment, cacheModerators, cachePost, checkModAction, formatPriorModAction, formatRemovedFallback, isRedactedContent, isRemovedByReddit } from "./handlers.js";
 import type { TriggerContext } from "@devvit/public-api";
-import type { CommentSubmit, ModAction, PostSubmit } from "@devvit/protos";
+import type { CommentSubmit, ModAction, PostSubmit, PostUpdate } from "@devvit/protos";
 
 describe("handlers", () => {
   beforeEach(() => {
@@ -5293,17 +5293,180 @@ describe("handlers", () => {
       expect(isRemovedByReddit("[ Removed by Reddit ]")).toBe(true);
       expect(isRemovedByReddit("[Removed by Reddit]")).toBe(true);
       expect(isRemovedByReddit(" [removed by reddit] ")).toBe(true);
+      expect(
+        isRemovedByReddit(
+          "[ Removed by Reddit on account of violating the [content policy](https://www.reddit.com/help/contentpolicy). ]"
+        )
+      ).toBe(true);
+      expect(
+        isRemovedByReddit("[ Removed by Reddit in response to a copyright notice. ]")
+      ).toBe(true);
+      expect(
+        isRemovedByReddit("[ Removed by Reddit in response to a legal request. ]")
+      ).toBe(true);
       expect(isRemovedByReddit("[deleted]")).toBe(false);
       expect(isRemovedByReddit("I got [Removed by Reddit] yesterday")).toBe(false);
+      expect(
+        isRemovedByReddit(
+          "[ Removed by Reddit in response to a copyright notice. ] extra [text]"
+        )
+      ).toBe(false);
+      expect(
+        isRemovedByReddit("[ Removed by Reddit on account of violating\nthe content policy. ]")
+      ).toBe(false);
       expect(isRemovedByReddit(undefined)).toBe(false);
 
       expect(isRedactedContent("[Removed by Reddit]")).toBe(true);
       expect(isRedactedContent("[ Removed by Reddit ]")).toBe(true);
+      expect(
+        isRedactedContent(
+          "[ Removed by Reddit on account of violating the [content policy](https://www.reddit.com/help/contentpolicy). ]"
+        )
+      ).toBe(true);
       expect(isRedactedContent("[deleted]")).toBe(true);
       expect(isRedactedContent("[ removed ]")).toBe(true);
       expect(isRedactedContent("Normal comment text")).toBe(false);
       expect(isRedactedContent("")).toBe(false);
       expect(isRedactedContent(undefined)).toBe(false);
+    });
+
+    it("prevents PostUpdate overwrite and restores cached body on long-form Reddit removal notice", async () => {
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      const policyNotice =
+        "[ Removed by Reddit on account of violating the [content policy](https://www.reddit.com/help/contentpolicy). ]";
+      const redisSet = vi.fn().mockResolvedValue("OK");
+      const getPostById = vi.fn().mockResolvedValue({
+        title: "Original Post Title",
+        body: policyNotice,
+        url: "https://www.reddit.com/r/testsub/comments/longform/test/",
+      });
+
+      // 1. PostUpdate with body-only long-form Reddit notice should NOT overwrite cache
+      await cachePost(
+        {
+          type: "PostUpdate",
+          post: {
+            id: "t3_longform",
+            title: "Original Post Title",
+            selftext: policyNotice,
+            url: "https://www.reddit.com/r/testsub/comments/longform/test/",
+            deleted: false,
+          },
+        } as unknown as PostUpdate,
+        {
+          redis: { set: redisSet },
+          reddit: { getPostById },
+        } as unknown as TriggerContext
+      );
+      expect(getPostById).toHaveBeenCalledWith("t3_longform");
+      expect(redisSet).not.toHaveBeenCalled();
+      expect(logSpy).toHaveBeenCalledWith(
+        `[cache] [PostUpdate] Skipped caching t3_longform: body=${policyNotice}`
+      );
+
+      // 2. checkModAction restores both cached title and cached body when selftext is long-form notice
+      const createModInboxConversation = vi.fn().mockResolvedValue("conv_longform");
+      await checkModAction(
+        {
+          id: "ModAction_longform_1",
+          action: "removelink",
+          moderator: { name: "Anti-Evil Operations" },
+          subreddit: { id: "t5_testsub", name: "testsub" },
+          targetPost: {
+            id: "t3_longform",
+            permalink: "/r/testsub/comments/longform/test/",
+            title: "[ Removed by Reddit ]",
+            selftext: policyNotice,
+            createdAt: Date.now() - 60_000,
+          },
+        } as unknown as ModAction,
+        {
+          settings: {
+            getAll: vi.fn().mockResolvedValue({
+              sendModmail: true,
+              modmailNotification: false,
+              archiveModmail: false,
+              webhookURL: "",
+              excludeContext: false,
+              addModNote: false,
+            }),
+          },
+          redis: {
+            get: vi.fn().mockImplementation(async (key: string) => {
+              if (key === "mods") return "localmod";
+              if (key === "t3_longform") {
+                return JSON.stringify({
+                  title: "Original Post Title",
+                  body: "Original post body text",
+                  url: "https://www.reddit.com/r/testsub/comments/longform/test/",
+                });
+              }
+              return undefined;
+            }),
+            set: vi.fn().mockResolvedValue("OK"),
+          },
+          reddit: {
+            modMail: { createModInboxConversation },
+          },
+        } as unknown as TriggerContext
+      );
+      expect(createModInboxConversation).toHaveBeenCalledTimes(1);
+      const bodyMarkdown = createModInboxConversation.mock.calls[0][0].bodyMarkdown as string;
+      expect(bodyMarkdown).toContain("* **Title (Cached):** Original Post Title");
+      expect(bodyMarkdown).toContain("* **Body (Cached):**\n  > Original post body text");
+
+      // 3. checkModAction restores cached body on body-only long-form redaction (title intact)
+      const createModInboxConversation2 = vi.fn().mockResolvedValue("conv_longform_2");
+      await checkModAction(
+        {
+          id: "ModAction_longform_2",
+          action: "removelink",
+          moderator: { name: "Reddit Legal" },
+          subreddit: { id: "t5_testsub", name: "testsub" },
+          targetPost: {
+            id: "t3_longform2",
+            permalink: "/r/testsub/comments/longform2/test/",
+            title: "Intact Post Title",
+            selftext: "[ Removed by Reddit in response to a copyright notice. ]",
+            createdAt: Date.now() - 60_000,
+          },
+        } as unknown as ModAction,
+        {
+          settings: {
+            getAll: vi.fn().mockResolvedValue({
+              sendModmail: true,
+              modmailNotification: false,
+              archiveModmail: false,
+              webhookURL: "",
+              excludeContext: false,
+              addModNote: false,
+            }),
+          },
+          redis: {
+            get: vi.fn().mockImplementation(async (key: string) => {
+              if (key === "mods") return "localmod";
+              if (key === "t3_longform2") {
+                return JSON.stringify({
+                  title: "Intact Post Title",
+                  body: "Original copyrighted body",
+                  url: "https://www.reddit.com/r/testsub/comments/longform2/test/",
+                });
+              }
+              return undefined;
+            }),
+            set: vi.fn().mockResolvedValue("OK"),
+          },
+          reddit: {
+            modMail: { createModInboxConversation: createModInboxConversation2 },
+          },
+        } as unknown as TriggerContext
+      );
+      expect(createModInboxConversation2).toHaveBeenCalledTimes(1);
+      const bodyMarkdown2 = createModInboxConversation2.mock.calls[0][0].bodyMarkdown as string;
+      expect(bodyMarkdown2).toContain("* **Title:** Intact Post Title");
+      expect(bodyMarkdown2).toContain("* **Body (Cached):**\n  > Original copyrighted body");
+
+      logSpy.mockRestore();
     });
   });
 
